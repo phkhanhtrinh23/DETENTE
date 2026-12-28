@@ -41,7 +41,7 @@ print(outcome.lower)  # no recipes over this catalog cost less
 ```
 
 This takes about half a minute on a laptop and ends at a cost of 17, down from 31. The search is random,
-so other seeds may need more rounds than the default of eight. The agents of the example follow
+so other seeds may stop at a higher cost. The agents of the example follow
 a script. For a language model, pass a function that sends a prompt and returns the text with
 its number of tokens:
 
