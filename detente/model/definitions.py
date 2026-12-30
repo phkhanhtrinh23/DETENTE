@@ -21,6 +21,7 @@ class Definition:
     name: str
     sql: str
     description: str = field(default="", compare=False)
+    materialized: bool = True
 
 
 @dataclass(frozen=True)

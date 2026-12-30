@@ -3,7 +3,7 @@
 import logging
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from detente.evidence.protection import check_protection
 from detente.evidence.recipes import RecipeTests
@@ -11,6 +11,7 @@ from detente.evidence.search import PairSearch
 from detente.model import Problem
 from detente.negotiation.agents import Agent, OfferView, Planner, PlanView, Proposal
 from detente.negotiation.answers import Answerer
+from detente.negotiation.language_model import LanguageModelAgent, LanguageModelPlanner, Usage
 from detente.negotiation.memory import Memories
 from detente.negotiation.switching import failures, reopen
 from detente.programs import Release, Target, lower_bound, net_worth, shares, target, upper_bound, worth_of_facts
@@ -55,6 +56,27 @@ class Outcome:
     shares: Mapping[str, float]
     memories: Memories
     rounds: tuple[Round, ...]
+    usage: tuple[Usage, ...]
+    agent_tokens: Mapping[str, int]
+    overshoot: Mapping[str, int]
+
+    @property
+    def group_tokens(self):
+        return sum(call.total for call in self.usage)
+
+    def token_report(self):
+        """JSON-ready usage for a single method and group, including rejected calls."""
+        return {
+            "group_tokens": self.group_tokens,
+            "agent_tokens": dict(self.agent_tokens),
+            "overshoot": dict(self.overshoot),
+            "calls": [asdict(c) for c in self.usage],
+        }
+
+
+def _check_bounds(lower: float, upper: Release):
+    if not lower <= upper.cost + 1e-9:
+        raise RuntimeError(f"Inconsistent bounds: lower {lower}, upper {upper.cost}")
 
 
 class Detente:
@@ -74,6 +96,13 @@ class Detente:
         self.memories = Memories(problem, tests)
         self._agents = agents
         self._planner = planner
+        clients = [a for a in agents.values() if isinstance(a, LanguageModelAgent)]
+        if len({id(a) for a in clients}) != len(clients) or any(a._client.calls or a._client.used for a in clients):
+            raise ValueError("use a fresh language model agent per goal and run")
+        if isinstance(planner, LanguageModelPlanner):
+            if planner._client.calls:
+                raise ValueError("use a fresh planner per run")
+            planner.bind(agents)
         self._search = search or PairSearch(problem)
         self._answerer = Answerer(problem, self.memories, self._search, agents)
         self._answered: set[tuple[str, frozenset[str], int]] = set()
@@ -90,14 +119,14 @@ class Detente:
             seed = (self.settings.seed, number)
             self._add_plan(best, seed)
             lower = lower_bound(self.problem, self.memories.catalog, self.memories.facts())
-            proposed = target(self.problem, self.memories.catalog, self.memories.constraints())
+            proposed = self._target()
             answers = self._answerer.answer(proposed, seed)
             self._remember_answers(proposed, answers)
-            best = self._upper()
+            best = self._upper(lower)
             released, failed = self._release(best, seed)
             if failed:
-                best = self._upper()
-            without = self._upper(without_detail=True)
+                best = self._upper(lower)
+            without = self._upper(lower, without_detail=True)
             fallen = best.cost < least[0] - 1e-6 or without.cost < least[1] - 1e-6
             least = [min(least[0], best.cost), min(least[1], without.cost)]
             still = 0 if fallen else still + 1
@@ -109,6 +138,9 @@ class Detente:
             if done:
                 break
         return self._outcome(best, rounds)
+
+    def _target(self):
+        return target(self.problem, self.memories.catalog, self.memories.constraints())
 
     def _today(self) -> Release:
         """Today's layers with their cost, after today's recipes and protections were checked."""
@@ -133,10 +165,15 @@ class Detente:
         price = cost(problem, memories.catalog, problem.placement, degrees, recipes)
         return Release(problem.placement, degrees, recipes, price)
 
-    def _upper(self, without_detail: bool = False) -> Release:
+    def _upper(self, lower, without_detail: bool = False) -> Release:
         memories = self.memories
         without = self._detail() if without_detail else ()
-        return upper_bound(self.problem, memories.catalog, memories.recipes, memories.safe, without)
+        upper = upper_bound(self.problem, memories.catalog, memories.recipes, memories.safe, without)
+        _check_bounds(lower, upper)
+        # Newly discovered pairs and leaks must also agree before pricing offers.
+        if not without_detail:
+            _check_bounds(lower_bound(self.problem, memories.catalog, memories.facts()), upper)
+        return upper
 
     def _detail(self) -> tuple[str, ...]:
         """The most expensive definition of today's layers, if they have any."""
@@ -244,6 +281,13 @@ class Detente:
     def _outcome(self, best: Release, rounds: list[Round]) -> Outcome:
         facts = self.memories.facts()
         lower = lower_bound(self.problem, self.memories.catalog, facts)
+        _check_bounds(lower, best)
         _, worths = worth_of_facts(self.problem, self.memories.catalog, facts)
         divided = shares(self.problem, facts, worths)
-        return Outcome(self.in_use, best, lower, divided, self.memories, tuple(rounds))
+        clients = {name: a._client for name, a in self._agents.items() if isinstance(a, LanguageModelAgent)}
+        calls = [call for c in clients.values() for call in c.calls]
+        if isinstance(self._planner, LanguageModelPlanner):
+            calls.extend(self._planner._client.calls)
+        used = {name: c.used for name, c in clients.items()}
+        excess = {name: max(0, c.used - c.token_limit) for name, c in clients.items()}
+        return Outcome(self.in_use, best, lower, divided, self.memories, tuple(rounds), tuple(calls), used, excess)

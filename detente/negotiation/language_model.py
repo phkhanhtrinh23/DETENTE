@@ -4,6 +4,7 @@ import json
 import re
 import threading
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -21,40 +22,89 @@ class Reply:
     """The text of a language model, and the tokens read and written for it."""
 
     text: str
-    tokens: int
+    input_tokens: int
+    output_tokens: int
+
+    def __post_init__(self):
+        if any(type(n) is not int or n < 0 for n in (self.input_tokens, self.output_tokens)):
+            raise ValueError("invalid token usage")
+
+    @property
+    def tokens(self):
+        return self.input_tokens + self.output_tokens
 
 
-Complete = Callable[[str], Reply]
+Complete = Callable[[str, int], Reply]
+
+
+@dataclass(frozen=True)
+class Usage:
+    operation: str
+    attempt: int
+    input_tokens: int
+    output_tokens: int
+    output_limit: int
+    charges: dict[str, int]
+    rejected: bool
+
+    @property
+    def total(self):
+        return self.input_tokens + self.output_tokens
 
 
 @dataclass
 class _Client:
-    """Asks for JSON, once more if the reply is malformed, and stops at the token limit."""
-
     complete: Complete
+    count_tokens: Callable[[str], int]
     token_limit: int
     used: int = 0
-    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    calls: list[Usage] = field(default_factory=list)
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def ask(self, prompt: str) -> dict[str, Any]:
-        for _ in range(2):
-            if self.used >= self.token_limit:
-                return {}
-            reply = self.complete(prompt)
-            with self._lock:
-                self.used += reply.tokens
-            parsed = _parse(reply.text)
-            if parsed is not None:
-                return parsed
+    def ask(self, prompt, operation, accounts):
+        # Hold all participating accounts through completion, in a stable order.
+        if not accounts:
+            return {}
+        if len({id(a) for a in accounts.values()}) != len(accounts):
+            raise ValueError("each agent needs its own token account")
+        with ExitStack() as locks:
+            for account in sorted(accounts.values(), key=id):
+                locks.enter_context(account.lock)
+            inputs = self.count_tokens(prompt)
+            if type(inputs) is not int or inputs < 0:
+                raise ValueError("invalid input count")
+            for attempt in (1, 2):
+                remaining = min(a.token_limit - a.used for a in accounts.values())
+                cap = remaining * len(accounts) - inputs
+                if cap <= 0:
+                    return {}
+                reply = self.complete(prompt, cap)
+                share, extra = divmod(reply.tokens, len(accounts))
+                charges = {name: share + int(i < extra) for i, name in enumerate(sorted(accounts))}
+                rejected = reply.input_tokens > inputs or reply.output_tokens > cap
+                for name, account in accounts.items():
+                    account.used += charges[name]
+                self.calls.append(
+                    Usage(operation, attempt, reply.input_tokens, reply.output_tokens, cap, charges, rejected)
+                )
+                if rejected:
+                    return {}
+                parsed = _parse(reply.text)
+                if parsed is not None:
+                    return parsed
         return {}
 
 
 class LanguageModelAgent:
     """The data agent of one goal. `complete` sends a prompt to any language model."""
 
-    def __init__(self, schema: Schema, complete: Complete, token_limit: int = 24_000):
+    def __init__(
+        self, schema: Schema, complete: Complete, count_tokens: Callable[[str], int], token_limit: int = 24_000
+    ):
         self._schema = schema
-        self._client = _Client(complete, token_limit)
+        if type(token_limit) is not int or token_limit < 0:
+            raise ValueError("token_limit must be a nonnegative integer")
+        self._client = _Client(complete, count_tokens, token_limit)
 
     def write_recipes(self, question: Question) -> list[str]:
         """Queries over the visible definitions that may reach the goal."""
@@ -67,7 +117,7 @@ class LanguageModelAgent:
             "database. If no query over these definitions can do this, reply with an empty list.",
             'Reply with JSON: {"recipes": ["SELECT ..."]}',
         ]
-        reply = self._client.ask("\n\n".join(p for p in parts if p))
+        reply = self._client.ask("\n\n".join(p for p in parts if p), "recipe", {question.goal.name: self._client})
         return [sql for sql in _list(reply, "recipes") if isinstance(sql, str)]
 
     def counter_offers(self, view: OfferView) -> list[Offer]:
@@ -94,7 +144,7 @@ class LanguageModelAgent:
             "recipe over definitions with each offer.",
             'Reply with JSON: {"offers": [{"name": "...", "sql": "SELECT ...", "recipe": "SELECT ..."}]}',
         ]
-        reply = self._client.ask("\n\n".join(p for p in parts if p))
+        reply = self._client.ask("\n\n".join(p for p in parts if p), "counter_offer", {view.goal.name: self._client})
         return [
             Offer(definition, offer.get("recipe") if isinstance(offer.get("recipe"), str) else None)
             for offer in _list(reply, "offers")
@@ -105,19 +155,28 @@ class LanguageModelAgent:
 class LanguageModelPlanner:
     """Writes a complete plan for all goals that their teams disclose."""
 
-    def __init__(self, schema: Schema, complete: Complete, token_limit: int = 200_000):
+    def __init__(self, schema: Schema, complete: Complete, count_tokens: Callable[[str], int]):
         self._schema = schema
-        self._client = _Client(complete, token_limit)
+        self._client = _Client(complete, count_tokens, 0)
+        self._accounts = {}
+
+    def bind(self, agents):
+        self._accounts = {
+            name: agent._client for name, agent in agents.items() if isinstance(agent, LanguageModelAgent)
+        }
 
     def plan(self, view: PlanView) -> Plan:
         """Definitions, and a recipe over them for every goal."""
+        if any(g.disclosed and g.name not in self._accounts for g in view.needs):
+            raise ValueError("bind the planner to a language model agent for each disclosed goal")
         protected = "\n".join(
             f"- {g.name}: {g.description or g.value}; hidden from {', '.join(sorted(g.audience))}"
             for g in view.protections
+            if g.disclosed
         )
         parts = [
             _describe_schema(self._schema),
-            "\n\n".join(_describe_goal(g) for g in view.needs),
+            "\n\n".join(_describe_goal(g) for g in view.needs if g.disclosed),
             f"Values that must stay uncertain:\n{protected}" if protected else "",
             "Cheapest layers so far:\n" + _describe_release(view.best, view.catalog),
             "Errors of your last plan:\n" + "\n".join(f"- {e}" for e in view.errors) if view.errors else "",
@@ -126,7 +185,11 @@ class LanguageModelPlanner:
             'Reply with JSON: {"definitions": [{"name": "...", "sql": "SELECT ..."}], '
             '"recipes": {"goal": "SELECT ..."}}',
         ]
-        reply = self._client.ask("\n\n".join(p for p in parts if p))
+        reply = self._client.ask(
+            "\n\n".join(p for p in parts if p),
+            "planner",
+            {g.name: self._accounts[g.name] for g in view.needs if g.disclosed},
+        )
         definitions = [d for item in _list(reply, "definitions") if (d := _definition(item))]
         recipes = reply.get("recipes")
         recipes = recipes if isinstance(recipes, dict) else {}

@@ -1,11 +1,11 @@
 import pytest
-from scripted import PAIRS
 
 from detente.evidence import CheckedRecipe, Fact, Pair, SafeView
 from detente.example import BUYERS, CLAIMANTS, NET, ORDERS, RECIPES, RETURNED, ROUNDED, shop_problem
 from detente.model import Recipe
 from detente.programs import lower_bound, net_worth, shares, upper_bound, worth_of_facts
 from detente.programs.release import cost
+from detente.trace import PAIRS
 
 CATALOG = {d.name: d for d in (ORDERS, NET, RETURNED, BUYERS, CLAIMANTS, ROUNDED)}
 READS = {

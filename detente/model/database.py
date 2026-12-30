@@ -2,6 +2,7 @@
 
 import functools
 import itertools
+import struct
 import weakref
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -16,7 +17,6 @@ Row = tuple[Any, ...]
 Role = Literal["key", "attribute", "amount"]
 
 _BATCH = 500  # rows per INSERT
-_DIGITS = 14  # significant digits to which doubles are compared, since their sums depend on the order
 
 
 @dataclass(frozen=True)
@@ -83,7 +83,10 @@ class Relation:
 
     @functools.cached_property
     def _counts(self) -> Counter:
-        return Counter(self.rows)
+        # SQL can distinguish signed zeros even though Python compares them equal.
+        return Counter(
+            tuple((float, struct.pack(">d", v)) if isinstance(v, float) else v for v in row) for row in self.rows
+        )
 
 
 Program = str | Callable[[Mapping[str, Relation]], Relation]
@@ -103,14 +106,7 @@ _numbers = itertools.count()
 
 
 def _clean(value: Any) -> Any:
-    if isinstance(value, bool) or value is None:
-        return value
-    if isinstance(value, Decimal):
-        near = float(value)
-        return near if Decimal(repr(near)) == value else Fraction(value)
-    if isinstance(value, float):
-        return float(f"{value:.{_DIGITS}g}") + 0.0  # turns -0.0 into 0.0
-    return value
+    return Fraction(value) if isinstance(value, Decimal) else value
 
 
 def _drop(cursor: duckdb.DuckDBPyConnection, names: Sequence[str]) -> None:

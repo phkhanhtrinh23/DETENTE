@@ -2,7 +2,6 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-from scripted import PAIRS, orders
 
 from detente.evidence import Leak, Pair, PairSearch, RecipeTests, SafeView
 from detente.evidence.edits import EDITS, generator, random_database
@@ -11,6 +10,7 @@ from detente.evidence.sums import refute_or_solve, value_range
 from detente.example import BUYERS, NET, ORDERS, RECIPES, RETURNED, ROUNDED, SCHEMA, shop_problem
 from detente.model import Column, Database, Definition, Degree, NeedingGoal, ProtectingGoal, Recipe, Schema, Table
 from detente.model.sums import SumColumn, SumModel
+from detente.trace import PAIRS, orders
 
 CATALOG = {d.name: d for d in (ORDERS, NET, RETURNED, BUYERS, ROUNDED)}
 

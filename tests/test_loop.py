@@ -1,7 +1,6 @@
 from dataclasses import replace
 
 import pytest
-from scripted import ScriptedSearch, orders
 
 from detente import Detente, LanguageModelAgent, LanguageModelPlanner, Plan, Reply, Settings
 from detente.evidence import Doubt, SafeView
@@ -20,30 +19,26 @@ from detente.example import (
 from detente.model import Definition, Degree
 from detente.negotiation.agents import PlanView, Question
 from detente.negotiation.switching import definition_changed, failures, language_model_changed
+from detente.trace import ScriptedSearch, orders, paper_trace
 
 QUICK = Settings(random_databases=10, random_rows=5)
 
 
-class DefinitionsOnly:
-    """Offers definitions without their recipes, as in the table of the paper."""
-
-    def __init__(self, agent):
-        self.write_recipes = agent.write_recipes
-        self._offers = agent.counter_offers
-
-    def counter_offers(self, view):
-        return [replace(offer, recipe=None) for offer in self._offers(view)]
-
-
 @pytest.fixture(scope="module")
 def outcome():
-    problem = shop_problem()
-    agents = {name: DefinitionsOnly(agent) for name, agent in scripted_agents().items()}
-    return Detente(problem, agents, settings=QUICK, search=ScriptedSearch(problem)).run()
+    return paper_trace()
 
 
 def test_the_loop_settles_the_running_example(outcome):
-    assert [r.lower for r in outcome.rounds] == pytest.approx([0, 4, 10, 17])
+    assert [r.offers for r in outcome.rounds] == [("net",), ("buyers", "claimants", "rounded"), ("returned",), ()]
+    assert outcome.rounds[2].target.placement == {
+        ("net", "Sales"),
+        ("buyers", "Sales"),
+        ("rounded", "Service"),
+        ("claimants", "Service"),
+    }
+    assert outcome.rounds[3].target.placement == outcome.rounds[2].target.placement | {("returned", "company")}
+    assert [r.lower for r in outcome.rounds] == pytest.approx([0, 4, 12, 17])
     assert [r.upper for r in outcome.rounds] == pytest.approx([31, 31, 31, 17])
     assert outcome.lower == pytest.approx(outcome.in_use.cost) == pytest.approx(17)
     assert outcome.in_use.degrees["Fraud"] == 1
@@ -110,11 +105,16 @@ def test_a_changed_definition_opens_only_the_goals_that_read_it():
 def test_language_model_agent_reads_json_and_stops_at_its_limit():
     prompts = []
 
-    def complete(prompt):
+    def complete(prompt, cap):
+        assert cap == (100 if not prompts else 40)
         prompts.append(prompt)
-        return Reply("not json" if len(prompts) == 1 else 'Here: {"recipes": ["SELECT month, net FROM net"]}', 60)
+        return Reply(
+            "not json" if len(prompts) == 1 else 'Here: {"recipes": ["SELECT month, net FROM net"]}',
+            20,
+            40 if len(prompts) == 1 else 20,
+        )
 
-    agent = LanguageModelAgent(SCHEMA, complete, token_limit=100)
+    agent = LanguageModelAgent(SCHEMA, complete, lambda prompt: 20, token_limit=120)
     question = Question(shop_problem().need("Finance"), 0, (NET,), (), ())
     assert agent.write_recipes(question) == ["SELECT month, net FROM net"]
     assert agent.write_recipes(question) == []
@@ -125,9 +125,22 @@ def test_language_model_planner_ignores_malformed_parts():
     definitions = '[{"name": "net", "sql": "SELECT 1"}, {"name": "a b", "sql": "x"}, 3]'
     text = f'{{"definitions": {definitions}, "recipes": {{"Finance": 1}}}}'
     problem = shop_problem()
-    planner = LanguageModelPlanner(SCHEMA, lambda prompt: Reply(text, 1))
+
+    def complete(prompt, cap):
+        return Reply(text, 1, 2)
+
+    planner = LanguageModelPlanner(SCHEMA, complete, len)
+    planner.bind({"Finance": LanguageModelAgent(SCHEMA, complete, len)})
     release = Detente(problem, {}, settings=QUICK, search=ScriptedSearch(problem)).in_use
-    plan = planner.plan(PlanView(problem.needs, problem.protections, {"orders": problem.definitions[0]}, release, ()))
+    plan = planner.plan(
+        PlanView(
+            (replace(problem.needs[0], disclosed=True),),
+            problem.protections,
+            {"orders": problem.definitions[0]},
+            release,
+            (),
+        )
+    )
     assert [d.name for d in plan.definitions] == ["net"] and plan.recipes == {}
 
 
@@ -140,7 +153,7 @@ def test_today_is_the_first_layer_in_use():
 
 def test_today_reaches_a_weaker_protection():
     base = shop_problem()
-    # The hand-made pair has a least error of 15, which is enough for the second degree only.
+    # The hand-made pair has a least error of 14.5, which is enough for the second degree only.
     weaker = replace(base.protections[0], degrees=(Degree(200, 0), Degree(10, 1), Degree(0, 6)))
     problem = replace(base, protections=(weaker,), placement=frozenset())
     assert Detente(problem, {}, settings=QUICK, search=ScriptedSearch(problem)).in_use.degrees["Privacy"] == 1

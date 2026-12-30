@@ -1,12 +1,12 @@
 import math
 
 import pytest
-from scripted import orders
 
 from detente.example import NET, ORDERS, SCHEMA, shop_problem
 from detente.model import Definition, Degree, NeedingGoal, Relation, distance, least_error, tables_read
 from detente.model.database import QueryError
 from detente.model.definitions import copied_table, recipe_from_sql
+from detente.trace import orders
 
 
 def test_missing_rows_count_as_zero_and_texts_have_to_be_equal():

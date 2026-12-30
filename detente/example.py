@@ -80,6 +80,10 @@ _DEGREES = {
 }
 
 
+CASE_A = Database(SCHEMA, {"orders": [(1, 1, "Ann", 100, 75), (2, 1, "Bob", 60, 10), (3, 1, "Cy", 50, 0)]})
+CASE_B = CASE_A.replace("orders", [(1, 1, "Ann", 70, 45), *CASE_A.rows["orders"][1:]])
+
+
 def shop_problem() -> Problem:
     """Today, all four agents read the orders, which cost 25 and reveal what Privacy hides, a loss of 6."""
     needs = tuple(
@@ -109,7 +113,7 @@ def shop_problem() -> Problem:
     )
     return Problem(
         schema=SCHEMA,
-        today=Database(SCHEMA, {"orders": [(1, 1, "Ann", 100, 60), (2, 1, "Bob", 100, 60)]}),
+        today=CASE_A,
         needs=needs,
         protections=(privacy,),
         levels=levels,
@@ -141,8 +145,8 @@ def scripted_agents() -> Mapping[str, ScriptedAgent]:
     """One agent per needing goal, with one offer (or none) per round, as in the paper."""
     offers = {
         "Finance": [NET],
-        "Marketing": [None, None, BUYERS],
-        "Support": [None, RETURNED, CLAIMANTS],
+        "Marketing": [None, BUYERS],
+        "Support": [None, CLAIMANTS, RETURNED],
         "Fraud": [None, ROUNDED],
     }
     return {name: ScriptedAgent(RECIPES[name], script) for name, script in offers.items()}

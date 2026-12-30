@@ -29,35 +29,84 @@ of the columns with a fixed seed.
 ## Use
 
 ```python
-from detente import Detente, Settings
+from detente.trace import paper_trace
+
+outcome = paper_trace()
+for r in outcome.rounds:
+    print(r.number, r.offers, r.lower, r.upper)
+print(outcome.in_use.cost)
+```
+
+Figure 1 uses Case A today (Ann 100/75, Bob 60/10, Cy 50/0). Case B changes Ann to
+70/45. Both have net revenue 125. Case B demonstrates information insufficiency for
+Marketing. Its total refunds of 55 and Ann's bucket starting at 40 imply a midpoint
+error of at most 7.5, below Privacy's threshold of 10. The protection witness for A
+instead changes Ann and Bob's refunds from 75 and 10 to 46 and 39.
+
+The Table 3 replay uses hand-picked pairs, definition-only offers and a preference for
+domain levels among equally cheap feasible targets. It solves each round and yields
+lower bounds 0, 4, 12, 17 and upper costs 31, 31, 31, 17. For ordinary randomized
+search use `Detente(shop_problem(), scripted_agents()).run()` with the imports below.
+The eight-round search can finish with a higher cost and an open gap. SQL observations preserve doubles including signed zero,
+and decimals are exact fractions. Round and final checks stop on L > U + 1e-9.
+
+### Reference SQL Promotion
+
+Run `uv run python -m detente.baseline` for a JSON comparison with scripted DETENTE.
+Both use the same shop prices, tests, hand-picked evidence, Upper and release rules.
+Each disclosed needing goal supplies a candidate view and a direct read recipe.
+The optimizer can select virtual or stored copies. Set prices using
+`Definition.materialized` and recipe reads to model refresh and execution costs.
+Both modes use temporary tables for validation. The shop charges the same for either.
+
+| Goals disclosed | Method | Best candidate | Cost in use |
+|---|---|---:|---:|
+| None | Scripted DETENTE | 17 | 17 |
+| None | Reference SQL Promotion | 31 | 31 |
+| All | Scripted DETENTE | 17 | 17 |
+| All | Reference SQL Promotion | 30 | 31 |
+
+The minimum saving to switch is 2. Neither method here calls a model. These are
+example costs only. The full benchmark and equal-token comparisons remain pending.
+
+### Language models
+
+Recipe and counter-offer prompts include the owner's approved SQL. Planning prompts
+include the references of disclosed goals. This evaluates rewriting with access to
+reference programs. The shop defaults to no disclosure.
+
+```python
+from detente import Detente, LanguageModelAgent, LanguageModelPlanner, Reply
 from detente.example import scripted_agents, shop_problem
 
 problem = shop_problem()
-outcome = Detente(problem, scripted_agents(), settings=Settings(random_databases=20)).run()
 
-print(outcome.in_use.cost, sorted(outcome.in_use.placement))  # the layers in use at the end
-print(outcome.in_use.recipes["Marketing"].program)  # what Marketing remembers
-print(outcome.lower)  # no recipes over this catalog cost less
-```
+def count_tokens(prompt: str) -> int:
+    return provider.count_input(prompt)  # include the full request template
 
-This takes about half a minute on a laptop and ends at a cost of 17, down from 31. The search is random,
-so other seeds may stop at a higher cost. The agents of the example follow
-a script. For a language model, pass a function that sends a prompt and returns the text with
-its number of tokens:
+def complete(prompt: str, max_output_tokens: int) -> Reply:
+    result = provider.generate(prompt, max_output_tokens=max_output_tokens)
+    return Reply(result.text, result.input_tokens, result.output_tokens)
 
-```python
-from detente import LanguageModelAgent, LanguageModelPlanner, Reply
-
-
-def complete(prompt: str) -> Reply:
-    text, tokens = ...  # call any model here
-    return Reply(text, tokens)
-
-
-agents = {goal.name: LanguageModelAgent(problem.schema, complete) for goal in problem.needs}
-planner = LanguageModelPlanner(problem.schema, complete)  # plans for goals with disclosed=True
+agents = {g.name: LanguageModelAgent(problem.schema, complete, count_tokens) for g in problem.needs}
+planner = LanguageModelPlanner(problem.schema, complete, count_tokens)
 outcome = Detente(problem, agents, planner).run()
+print(outcome.token_report())
 ```
+
+Supply a provider adapter with an exact or conservative input count, a hard output cap
+including reasoning, accurate usage and no hidden retries. Each agent has 24,000 tokens
+across eight rounds by default. The planner divides each call equally among disclosed
+needing agents, assigning remainder tokens in name order. The smallest remaining
+balance limits the call. A malformed response can trigger one separately charged retry.
+A provider that exceeds either reservation has its reply rejected and its actual usage
+recorded. Provider-side spending cannot be undone. Exclude runs with rejected calls,
+unknown usage or overshoot from fair comparisons.
+
+Use fresh clients per method, group and seed. Save `token_report()` with those identifiers
+for every run, including repeats. It records per-call input, output, cap, operation,
+attempt and agent charges, plus group totals and per-agent overshoot. Sum group totals
+across repeats once, since planner charges are already included.
 
 ## Layout
 
@@ -90,6 +139,8 @@ detente/
     switching.py       checks before a switch, and upkeep of memories after changes
     language_model.py  agents and a planner that ask a language model for SQL
   example.py           the running example of the paper
+  trace.py             deterministic Table 3 replay
+  baseline.py          Reference SQL Promotion and shop comparison
 ```
 
 ## Scope
