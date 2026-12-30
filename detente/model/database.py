@@ -170,7 +170,20 @@ class Database:
         `extra` holds constant relations that the program may read as well.
         """
         if callable(program):
-            return _call(program, {name: self.query(sql) for name, sql in definitions.items()} | dict(extra))
+            # Python programs must also see only the multiset, never the source order.
+            visible = {}
+            for name, sql in definitions.items():
+                relation = self.query(sql)
+                visible[name] = Relation(relation.columns, tuple(sorted(relation.rows, key=repr)))
+            return _call(program, visible | dict(extra))
+
+        # Direct Recipe instances bypass recipe_from_sql at proposal time.
+        from detente.model.definitions import recipe_from_sql
+
+        try:
+            recipe_from_sql("", program, definitions.keys() | extra.keys())
+        except ValueError as error:
+            raise QueryError(str(error)) from error
         for name in self._tables.keys() - definitions.keys() - extra.keys():
             self._open().execute(f'DROP TABLE {self._offered}."{name}"')
             del self._tables[name]
@@ -189,7 +202,13 @@ class Database:
         target = f'{self._offered}."{name}"'
         if source in self._relations:
             self._use(self._base)
-            cursor.execute(f"CREATE OR REPLACE TABLE {target} AS {source}")
+            # A definition denotes a bag. Break SQL sort ties such as +/-0 by
+            # representation so rowid and tied window keys cannot reveal source order.
+            source_sql = source.rstrip().removesuffix(";")
+            cursor.execute(
+                f"CREATE OR REPLACE TABLE {target} AS SELECT * FROM ({source_sql}\n) AS observed "
+                "ORDER BY COLUMNS(*), CAST(COLUMNS(*) AS VARCHAR)"
+            )
         else:
             columns = ", ".join(f'"{c}" {_type(relation, i)}' for i, c in enumerate(relation.columns))
             cursor.execute(f"CREATE OR REPLACE TABLE {target} ({columns})")
@@ -200,11 +219,22 @@ class Database:
         cursor = self._open()
         self._use(schema)
         try:
-            cursor.execute(sql)
+            result = cursor.sql(sql)
+            columns = tuple(result.columns)
+            # Python datetime truncates nanoseconds and timedelta folds months
+            # into days. Convert these columns in DuckDB before fetching rows.
+            temporal = [str(t) in {"TIMESTAMP_NS", "TIME_NS", "INTERVAL"} for t in result.types]
+            if any(temporal):
+                result = result.project("*")  # disambiguate duplicate output labels
+                projection = []
+                for name, convert in zip(result.columns, temporal, strict=True):
+                    identifier = '"' + name.replace('"', '""') + '"'
+                    projection.append(f"CAST({identifier} AS VARCHAR)" if convert else identifier)
+                result = result.project(", ".join(projection))
+            rows = result.fetchall()
         except duckdb.Error as error:
             raise QueryError(str(error).splitlines()[0]) from error
-        columns = tuple(d[0] for d in cursor.description)
-        return Relation(columns, tuple(tuple(map(_clean, row)) for row in cursor.fetchall()))
+        return Relation(columns, tuple(tuple(map(_clean, row)) for row in rows))
 
     def _use(self, schema: str) -> None:
         if self._current != schema:

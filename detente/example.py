@@ -5,6 +5,11 @@ the refunds of every customer, which Privacy wants to keep uncertain.
 """
 
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
+
+import sqlglot
+from sqlglot import exp
+from sqlglot.optimizer.qualify import qualify
 
 from detente.model import (
     Column,
@@ -62,15 +67,37 @@ _REFERENCES = {
 
 RECIPES = {
     "Finance": "SELECT month, net AS value FROM net",
-    "Marketing": "SELECT month, any_value(net + returned) / count(*) AS value "
+    "Marketing": "SELECT month, min(net + returned) / count(*) AS value "
     "FROM net JOIN returned USING (month) JOIN buyers USING (month) GROUP BY month",
-    "Support": "SELECT month, any_value(returned) / count(*) AS value "
+    "Support": "SELECT month, min(returned) / count(*) AS value "
     "FROM returned JOIN claimants USING (month) GROUP BY month",
     "Fraud": "SELECT customer, coalesce(refunds, 0) + 20 AS value FROM questions LEFT JOIN rounded USING (customer)",
 }
 
-# Any other definition, such as a stored ratio per customer, cannot be added up over regions and costs more.
-_REFRESH = {ORDERS: 22.0, NET: 1.0, RETURNED: 1.0, BUYERS: 1.0, CLAIMANTS: 1.0, ROUNDED: 1.0}
+
+@lru_cache(maxsize=4096)
+def _computation(sql: str) -> str:
+    """Shop tariff key for a single query, ignoring output and simple table aliases."""
+    query = sqlglot.parse_one(sql, read="duckdb")
+    if isinstance(query, exp.Select):
+        # Resolve GROUP BY aliases and expand * before discarding output labels.
+        schema = {t.name: {c.name: c.type for c in t.columns} for t in SCHEMA.tables}
+        try:
+            query = qualify(query, dialect="duckdb", schema=schema)
+        except sqlglot.errors.OptimizeError:
+            return ""  # unrecognized computations pay the default rate
+        query.set("expressions", [item.unalias() for item in query.expressions])
+        tables = list(query.find_all(exp.Table))
+        if len(tables) == 1 and not query.find(exp.Subquery) and not query.find(exp.With):
+            tables[0].set("alias", None)
+            for column in query.find_all(exp.Column):
+                column.set("table", None)
+    return query.sql(dialect="duckdb", normalize=True, comments=False)
+
+
+# Both storage modes use the same shop tariff. Other computations cost four.
+_REFRESH = {_computation(d.sql): 1.0 for d in (NET, RETURNED, BUYERS, CLAIMANTS, ROUNDED)}
+_REFRESH[_computation(ORDERS.sql)] = 22.0
 
 _DEGREES = {
     "Finance": (Degree(0, 0), Degree(0, 20)),
@@ -108,7 +135,7 @@ def shop_problem() -> Problem:
         **{name: frozenset({name}) for name in _REFERENCES},
     }
     prices = Prices(
-        refresh=lambda definition: _REFRESH.get(definition, 4.0),
+        refresh=lambda definition: _REFRESH.get(_computation(definition.sql), 4.0),
         offer=lambda definition, level: 3.0 if level == "company" else 2.0,
     )
     return Problem(
@@ -124,8 +151,8 @@ def shop_problem() -> Problem:
     )
 
 
-class ScriptedAgent:
-    """An agent with a recipe and offers written by hand instead of by a language model."""
+class ShopAgent:
+    """A shop agent with a predefined SQL recipe and a sequence of offers."""
 
     def __init__(self, recipe: str, offers: Sequence[Definition | None]):
         self._recipe = recipe
@@ -136,12 +163,12 @@ class ScriptedAgent:
         return [self._recipe]
 
     def counter_offers(self, view: OfferView) -> list[Offer]:
-        """The next definition of the script, if there is one, with the recipe that it is for."""
+        """Return the next scheduled offer with its recipe, or skip this round."""
         definition = self._offers.pop(0) if self._offers else None
         return [Offer(definition, self._recipe)] if definition else []
 
 
-def scripted_agents() -> Mapping[str, ScriptedAgent]:
+def shop_agents() -> Mapping[str, ShopAgent]:
     """One agent per needing goal, with one offer (or none) per round, as in the paper."""
     offers = {
         "Finance": [NET],
@@ -149,4 +176,4 @@ def scripted_agents() -> Mapping[str, ScriptedAgent]:
         "Support": [None, CLAIMANTS, RETURNED],
         "Fraud": [None, ROUNDED],
     }
-    return {name: ScriptedAgent(RECIPES[name], script) for name, script in offers.items()}
+    return {name: ShopAgent(RECIPES[name], sequence) for name, sequence in offers.items()}

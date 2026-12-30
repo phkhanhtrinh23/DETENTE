@@ -11,26 +11,44 @@ from detente import (
     NeedingGoal,
     Prices,
     Problem,
+    Recipe,
     Reply,
     Settings,
 )
-from detente.baseline import reference_promotion
+from detente.baseline import compare_shop, reference_promotion
 from detente.evidence import Pair
 from detente.evidence.recipes import RecipeTests
 from detente.evidence.search import _look_alike
 from detente.example import BUYERS, CASE_A, CASE_B, CLAIMANTS, NET, RETURNED, ROUNDED, SCHEMA, shop_problem
+from detente.model.database import QueryError
 from detente.negotiation.agents import Question
 from detente.programs import lower_bound, upper_bound
-from detente.trace import ScriptedSearch, orders
+from detente.trace import ShopPairSearch, orders
 
 
-def test_sql_threshold_bounds():
-    a, b = (orders((1, "Ann", sale, 0)) for sale in (1.0, 1.00000000000001))
+@pytest.mark.parametrize(
+    ("amounts", "definition", "reference", "recipe"),
+    [
+        (
+            (1.0, 1.00000000000001),
+            "SELECT sale FROM orders",
+            "SELECT COUNT(*) FROM orders WHERE sale > 1",
+            "SELECT COUNT(*) FROM sales WHERE sale > 1",
+        ),
+        (
+            (1, 2),
+            "SELECT make_timestamp_ns(CAST(sale AS BIGINT)) AS ts FROM orders",
+            "SELECT sum(sale) FROM orders",
+            "SELECT sum(epoch_ns(ts)) FROM sales",
+        ),
+    ],
+    ids=["float_threshold", "timestamp_ns"],
+)
+def test_sql_precision_bounds(amounts, definition, reference, recipe):
+    a, b = (orders((1, "Ann", sale, 0)) for sale in amounts)
     assert a.legal() and b.legal()
-    goal = NeedingGoal(
-        "count", "SELECT COUNT(*) FROM orders WHERE sale > 1", (), (Degree(0, 0), Degree(0, 10)), relative=False
-    )
-    sales = Definition("sales", "SELECT sale FROM orders")
+    goal = NeedingGoal("count", reference, (), (Degree(0, 0), Degree(0, 10)), relative=False)
+    sales = Definition("sales", definition)
     catalog = {"sales": sales}
     problem = Problem(
         SCHEMA,
@@ -48,7 +66,7 @@ def test_sql_threshold_bounds():
     assert not _look_alike((a, b), [sales], a)
     tests = RecipeTests(problem, 0, 0, 0)
     tests.add_pair(pair)
-    checked = tests.check_sql(goal, "SELECT COUNT(*) FROM sales WHERE sale > 1", catalog)
+    checked = tests.check_sql(goal, recipe, catalog)
     assert checked.degree == 0
     assert all(goal.error(checked.recipe, catalog, d) == 0 for d in (a, b))
     lower = lower_bound(problem, catalog, [pair.fact(goal, catalog)])
@@ -64,7 +82,7 @@ def test_snapshot():
     assert all(CASE_A.answer(d.sql) == CASE_B.answer(d.sql) for d in seen)
     assert [d.query(RETURNED.sql).rows[0][1] for d in (CASE_A, CASE_B)] == [85, 55]
     for day, safe in ((CASE_A, True), (CASE_B, False)):
-        search = ScriptedSearch(replace(problem, today=day))
+        search = ShopPairSearch(replace(problem, today=day))
         assert search.stays_uncertain(problem.protections[0], (*seen, RETURNED), 0, ()) == safe
 
 
@@ -95,7 +113,7 @@ def test_shared_budget_and_disclosure():
 
     agents = {g.name: LanguageModelAgent(SCHEMA, complete, lambda p: 1, 5) for g in p.needs}
     planner = LanguageModelPlanner(SCHEMA, complete, lambda p: 1)
-    out = Detente(p, agents, planner, Settings(rounds=2, random_databases=0), ScriptedSearch(p)).run()
+    out = Detente(p, agents, planner, Settings(rounds=2, random_databases=0), ShopPairSearch(p)).run()
     assert out.agent_tokens == {"Finance": 5, "Marketing": 5, "Support": 2, "Fraud": 2}
     assert out.group_tokens == 14 and not any(out.overshoot.values())
     assert sorted(c.operation for c in out.usage) == ["counter_offer", "counter_offer", "planner"]
@@ -111,7 +129,7 @@ def test_promotion_only_disclosed_and_prices_both_modes(stored):
             p.prices, refresh=lambda d: 1 if d.materialized == stored and d.name.startswith("reference") else 100
         ),
     )
-    out = reference_promotion(p, Settings(random_databases=0), ScriptedSearch(p))
+    out = reference_promotion(p, Settings(random_databases=0), ShopPairSearch(p))
     candidates = [d for d in out.memories.catalog.values() if d.name.startswith("reference")]
     assert len(candidates) == 2 and {d.sql for d in candidates} == {p.needs[0].reference}
     assert all(out.memories.catalog[name].materialized == stored for name, _ in out.best.placement)
@@ -120,7 +138,7 @@ def test_promotion_only_disclosed_and_prices_both_modes(stored):
 
 def test_bound_violation_stops_before_release(monkeypatch):
     p = shop_problem()
-    loop = Detente(p, {}, settings=Settings(rounds=1, random_databases=0), search=ScriptedSearch(p))
+    loop = Detente(p, {}, settings=Settings(rounds=1, random_databases=0), search=ShopPairSearch(p))
     monkeypatch.setattr("detente.negotiation.loop.lower_bound", lambda *args: 32)
     with pytest.raises(RuntimeError, match="Inconsistent bounds"):
         loop.run()
@@ -129,3 +147,89 @@ def test_bound_violation_stops_before_release(monkeypatch):
 def test_signed_zero_observations():
     day = orders()
     assert day.query("SELECT -0.0::DOUBLE AS x") != day.query("SELECT 0.0::DOUBLE AS x")
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_shop_refresh_prices_computations(stored):
+    p = shop_problem()
+    for sql in (
+        p.need("Finance").reference,
+        'SELECT "month" AS m, SUM("sale" - "refund") AS val FROM "orders" GROUP BY m',
+        "SELECT o.month, SUM(o.sale - o.refund) AS total FROM orders AS o GROUP BY o.month",
+    ):
+        renamed = Definition("other", sql, materialized=stored)
+        assert p.prices.refresh(renamed) == p.prices.refresh(NET) == 1
+    assert p.prices.refresh(Definition("net", p.need("Marketing").reference)) == 4
+    assert p.prices.refresh(Definition("renamed", "SELECT * FROM orders", materialized=stored)) == 22
+
+
+def test_disclosed_shop_comparison():
+    costs = {row["method"]: (row["upper"], row["released_cost"]) for row in compare_shop() if row["disclosed"]}
+    assert costs == {"DETENTE (shop example)": (17, 17), "Reference SQL Promotion": (27, 27)}
+
+
+def test_source_order_cannot_refute_the_lower_bound():
+    a, b = (orders((1, "Ann", x, 0), (1, "Bob", y, 0)) for x, y in ((1, 2), (2, 1)))
+    sales = Definition("sales", "SELECT sale FROM orders ORDER BY order_id")
+    catalog = {"sales": sales}
+    goal = NeedingGoal(
+        "initial", "SELECT first(sale ORDER BY order_id) FROM orders", (), (Degree(0, 0), Degree(0, 10)), relative=False
+    )
+    p = Problem(
+        SCHEMA,
+        a,
+        (goal,),
+        (),
+        {"company": frozenset({goal.name})},
+        Prices(lambda d: 1, lambda d, level: 0),
+        (sales,),
+        frozenset(),
+        (),
+    )
+    pair = Pair(goal.name, a, b)
+    assert not pair.told_apart_by(sales)
+    assert _look_alike((a, b), [sales], a)
+    tests = RecipeTests(p, 0, 0, 0)
+    tests.add_pair(pair)
+    sql = "SELECT first(sale) FROM sales"
+    assert tests.check_sql(goal, sql, catalog) is None
+    assert tests.check(goal, Recipe(goal.name, sql, frozenset(catalog)), catalog).degree == goal.given_up
+    ordered = tests.check_sql(goal, "SELECT first(sale ORDER BY sale) FROM sales", catalog)
+    assert ordered.degree == goal.given_up
+    lower = lower_bound(p, catalog, [pair.fact(goal, catalog)])
+    upper = upper_bound(p, catalog, [], [])
+    assert lower <= upper.cost + 1e-9
+    assert lower == upper.cost == 10
+
+    # With the order key exposed the same pair becomes distinguishable.
+    keyed = Definition("sales", "SELECT order_id, sale FROM orders")
+    assert pair.told_apart_by(keyed)
+    keyed_catalog = {"sales": keyed}
+    checked = tests.check_sql(goal, "SELECT first(sale ORDER BY order_id) FROM sales", keyed_catalog)
+    assert checked.degree == 0
+    lower = lower_bound(p, keyed_catalog, [pair.fact(goal, keyed_catalog)])
+    upper = upper_bound(p, keyed_catalog, [checked], [])
+    assert lower == upper.cost == 1
+
+    for day in (a, b):
+        offered = {"sales": sales.sql}
+        assert day.run("SELECT sale FROM sales ORDER BY rowid", offered, {}).rows == ((1,), (2,))
+        assert day.run(lambda view: view["sales"], offered, {}).rows == ((1,), (2,))
+        assert day.run("SELECT first(sale ORDER BY sale DESC) FROM sales", offered, {}).rows == ((2,),)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT first(sale) FROM sales",
+        "SELECT last(sale) FROM sales",
+        "SELECT list(sale) FROM sales",
+        "SELECT any_value(sale) FROM sales",
+        "SELECT row_number() OVER () FROM sales",
+        "SELECT sale FROM sales LIMIT 1",
+        "SELECT * FROM (SELECT sale FROM sales LIMIT 1) t ORDER BY sale",
+    ],
+)
+def test_direct_run_rejects_implicit_order(sql):
+    with pytest.raises(QueryError, match="ORDER BY"):
+        CASE_A.run(sql, {"sales": "SELECT sale FROM orders ORDER BY order_id"}, {})

@@ -1,10 +1,10 @@
-"""Hand-made pairs of the running example, in place of a search."""
+"""Database pairs and negotiation steps for the Table 3 example."""
 
 from dataclasses import replace
 
 from detente import Detente, Settings
 from detente.evidence import Pair
-from detente.example import CASE_A, CASE_B, SCHEMA, scripted_agents, shop_problem
+from detente.example import CASE_A, CASE_B, SCHEMA, shop_agents, shop_problem
 from detente.model import Database
 from detente.programs.release import cost
 
@@ -39,8 +39,8 @@ PAIRS = {
 PRIVACY = PAIRS["Fraud"][-1]
 
 
-class ScriptedSearch:
-    """Returns the first hand-made pair that answers a question."""
+class ShopPairSearch:
+    """Check the database pairs listed for each goal and return the first counterexample."""
 
     def __init__(self, problem):
         self.problem = problem
@@ -91,7 +91,7 @@ class _PaperLoop(Detente):
 
 def paper_trace():
     problem = shop_problem()
-    agents = {name: DefinitionsOnly(agent) for name, agent in scripted_agents().items()}
+    agents = {name: DefinitionsOnly(agent) for name, agent in shop_agents().items()}
     return _PaperLoop(
-        problem, agents, settings=Settings(random_databases=10, random_rows=5), search=ScriptedSearch(problem)
+        problem, agents, settings=Settings(random_databases=10, random_rows=5), search=ShopPairSearch(problem)
     ).run()

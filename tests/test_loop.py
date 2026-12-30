@@ -12,14 +12,14 @@ from detente.example import (
     RETURNED,
     ROUNDED,
     SCHEMA,
-    ScriptedAgent,
-    scripted_agents,
+    ShopAgent,
+    shop_agents,
     shop_problem,
 )
 from detente.model import Definition, Degree
 from detente.negotiation.agents import PlanView, Question
 from detente.negotiation.switching import definition_changed, failures, language_model_changed
-from detente.trace import ScriptedSearch, orders, paper_trace
+from detente.trace import ShopPairSearch, orders, paper_trace
 
 QUICK = Settings(random_databases=10, random_rows=5)
 
@@ -58,7 +58,7 @@ def test_no_goal_or_recipe_of_others_is_shown():
 
     problem = shop_problem()
     agents = {g.name: Watching() for g in problem.needs}
-    Detente(problem, agents, settings=Settings(rounds=2, random_databases=2), search=ScriptedSearch(problem)).run()
+    Detente(problem, agents, settings=Settings(rounds=2, random_databases=2), search=ShopPairSearch(problem)).run()
     assert {view.goal.name for view in seen} == set(agents)
 
 
@@ -71,7 +71,7 @@ def test_a_complete_plan_settles_disclosed_goals():
             assert len(view.needs) == 4
             return Plan([NET, RETURNED, BUYERS, CLAIMANTS, ROUNDED], RECIPES)
 
-    result = Detente(problem, scripted_agents(), Planned(), QUICK, ScriptedSearch(problem)).run()
+    result = Detente(problem, shop_agents(), Planned(), QUICK, ShopPairSearch(problem)).run()
     assert result.rounds[-1].upper == pytest.approx(17)
 
 
@@ -84,15 +84,15 @@ def test_a_release_waits_while_a_recipe_fails_on_a_recent_day():
         "FROM questions LEFT JOIN rounded USING (customer)"
     )
     problem = replace(base, recent_days=(orders(*refunds),))
-    agents = scripted_agents() | {"Fraud": ScriptedAgent(capped, [None, ROUNDED])}
-    result = Detente(problem, agents, settings=QUICK, search=ScriptedSearch(problem)).run()
+    agents = shop_agents() | {"Fraud": ShopAgent(capped, [None, ROUNDED])}
+    result = Detente(problem, agents, settings=QUICK, search=ShopPairSearch(problem)).run()
     assert not any(r.released for r in result.rounds if r.upper < 18)
     assert failures(result.memories, result.in_use) == []
 
 
 def test_a_changed_definition_opens_only_the_goals_that_read_it():
     problem = shop_problem()
-    memories = Detente(problem, scripted_agents(), settings=QUICK, search=ScriptedSearch(problem)).run().memories
+    memories = Detente(problem, shop_agents(), settings=QUICK, search=ShopPairSearch(problem)).run().memories
     pairs = list(memories.pairs)
     gross = Definition("net", "SELECT month, sum(sale) AS net FROM orders GROUP BY month")
     assert definition_changed(memories, gross) == ["Finance", "Marketing"]
@@ -131,7 +131,7 @@ def test_language_model_planner_ignores_malformed_parts():
 
     planner = LanguageModelPlanner(SCHEMA, complete, len)
     planner.bind({"Finance": LanguageModelAgent(SCHEMA, complete, len)})
-    release = Detente(problem, {}, settings=QUICK, search=ScriptedSearch(problem)).in_use
+    release = Detente(problem, {}, settings=QUICK, search=ShopPairSearch(problem)).in_use
     plan = planner.plan(
         PlanView(
             (replace(problem.needs[0], disclosed=True),),
@@ -146,36 +146,36 @@ def test_language_model_planner_ignores_malformed_parts():
 
 def test_today_is_the_first_layer_in_use():
     problem = shop_problem()
-    loop = Detente(problem, {}, settings=QUICK, search=ScriptedSearch(problem))
+    loop = Detente(problem, {}, settings=QUICK, search=ShopPairSearch(problem))
     assert loop.in_use.cost == pytest.approx(31)
     assert orders().legal()
 
 
 def test_today_reaches_a_weaker_protection():
     base = shop_problem()
-    # The hand-made pair has a least error of 14.5, which is enough for the second degree only.
+    # The privacy witness has a least error of 14.5, which is enough for the second degree only.
     weaker = replace(base.protections[0], degrees=(Degree(200, 0), Degree(10, 1), Degree(0, 6)))
     problem = replace(base, protections=(weaker,), placement=frozenset())
-    assert Detente(problem, {}, settings=QUICK, search=ScriptedSearch(problem)).in_use.degrees["Privacy"] == 1
+    assert Detente(problem, {}, settings=QUICK, search=ShopPairSearch(problem)).in_use.degrees["Privacy"] == 1
 
 
 def test_agents_see_no_recipes_of_others():
     problem, seen = shop_problem(), []
 
-    class Curious(ScriptedAgent):
+    class Curious(ShopAgent):
         def counter_offers(self, view):
             seen.append((view.goal.name, set(view.best.recipes) | set(view.best_without_detail.recipes)))
             return super().counter_offers(view)
 
     agents = {name: Curious(RECIPES[name], [NET]) for name in RECIPES}
-    Detente(problem, agents, settings=replace(QUICK, rounds=3), search=ScriptedSearch(problem)).run()
+    Detente(problem, agents, settings=replace(QUICK, rounds=3), search=ShopPairSearch(problem)).run()
     assert seen and all(names <= {goal} for goal, names in seen)
 
 
 def test_an_invisible_recipe_does_not_serve_a_goal_today():
     base = shop_problem()
     problem = replace(base, placement=frozenset())
-    in_use = Detente(problem, {}, settings=QUICK, search=ScriptedSearch(problem)).in_use
+    in_use = Detente(problem, {}, settings=QUICK, search=ShopPairSearch(problem)).in_use
     assert not in_use.recipes and in_use.degrees["Finance"] == 1
 
 
@@ -184,7 +184,7 @@ def test_the_expensive_definition_is_one_of_the_layer():
     unused = Definition("unused", "SELECT count(*) AS n FROM orders")
     prices = replace(base.prices, refresh=lambda d: 99.0 if d.name == "unused" else base.prices.refresh(d))
     problem = replace(base, prices=prices, definitions=(*base.definitions, unused))
-    loop = Detente(problem, {}, settings=QUICK, search=ScriptedSearch(problem))
+    loop = Detente(problem, {}, settings=QUICK, search=ShopPairSearch(problem))
     assert loop._detail() == ("orders",)
 
 
@@ -194,15 +194,15 @@ def test_a_recipe_that_breaks_on_a_recent_day_only_delays_the_release():
     broken = (
         "SELECT month, CAST(CASE WHEN net = 97 THEN 'bad' ELSE CAST(net AS VARCHAR) END AS DOUBLE) AS value FROM net"
     )
-    agents = scripted_agents() | {"Finance": ScriptedAgent(broken, [NET])}
-    result = Detente(problem, agents, settings=QUICK, search=ScriptedSearch(problem)).run()
+    agents = shop_agents() | {"Finance": ShopAgent(broken, [NET])}
+    result = Detente(problem, agents, settings=QUICK, search=ShopPairSearch(problem)).run()
     assert failures(result.memories, result.in_use) == []
     assert "bad" not in str([r.recipe.program for r in result.memories.recipes])
 
 
 def test_a_safe_view_answers_the_doubts_about_it():
     problem = shop_problem()
-    memories = Detente(problem, {}, settings=QUICK, search=ScriptedSearch(problem)).memories
+    memories = Detente(problem, {}, settings=QUICK, search=ShopPairSearch(problem)).memories
     memories.add_verdict(Doubt("Privacy", frozenset({"net"}), 0, protecting=True))
     memories.add_verdict(SafeView("Privacy", frozenset({"net", "returned"}), 0))
     assert not memories.doubts

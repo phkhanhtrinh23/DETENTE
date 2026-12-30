@@ -39,8 +39,8 @@ def compare_shop():
     """Run both methods with the same evidence, seed, disclosure and prices."""
     from dataclasses import replace
 
-    from detente.example import scripted_agents, shop_problem
-    from detente.trace import ScriptedSearch
+    from detente.example import shop_agents, shop_problem
+    from detente.trace import ShopPairSearch
 
     settings = Settings(random_databases=10, random_rows=5)
     base = shop_problem()
@@ -51,10 +51,10 @@ def compare_shop():
             protections=tuple(replace(g, disclosed=disclosed) for g in base.protections),
         )
         methods = {
-            "scripted DETENTE": Detente(
-                problem, scripted_agents(), settings=settings, search=ScriptedSearch(problem)
+            "DETENTE (shop example)": Detente(
+                problem, shop_agents(), settings=settings, search=ShopPairSearch(problem)
             ).run(),
-            "Reference SQL Promotion": reference_promotion(problem, settings, ScriptedSearch(problem)),
+            "Reference SQL Promotion": reference_promotion(problem, settings, ShopPairSearch(problem)),
         }
         for method, outcome in methods.items():
             yield {

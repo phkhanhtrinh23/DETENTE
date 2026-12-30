@@ -14,6 +14,40 @@ QUESTIONS = "questions"  # the name under which a recipe reads the keys that its
 _CHANGING = {"random", "rand", "setseed", "getenv", "uuid", "gen_random_uuid", "now", "today", "getvariable", "nextval"}
 
 
+_ORDER_SENSITIVE = {
+    "first",
+    "last",
+    "arbitrary",
+    "any_value",
+    "array_agg",
+    "list",
+    "group_concat",
+    "string_agg",
+    "arg_min",
+    "arg_max",
+    "arg_min_null",
+    "arg_max_null",
+    "max_by",
+    "min_by",
+    "row_number",
+    "first_value",
+    "last_value",
+    "nth_value",
+    "lead",
+    "lag",
+    "ntile",
+}
+
+
+def _ordered(call: exp.Func) -> bool:
+    if any(isinstance(child, exp.Order) for child in call.iter_expressions()):
+        return True
+    node = call.parent
+    while isinstance(node, (exp.Filter, exp.IgnoreNulls, exp.RespectNulls)):
+        node = node.parent
+    return isinstance(node, exp.Window) and bool(node.args.get("order"))
+
+
 @dataclass(frozen=True)
 class Definition:
     """Anything that a query over the base tables defines and that agents may read."""
@@ -47,6 +81,17 @@ def tables_read(sql: str) -> frozenset[str]:
         name = call.name if isinstance(call, exp.Anonymous) else call.sql_name()
         if name.lower() in _CHANGING or name.lower().startswith("current_"):
             raise ValueError(f"{name.lower()} depends on time or chance")
+        if name.lower() in _ORDER_SENSITIVE and not _ordered(call):
+            raise ValueError(f"{name.lower()} requires an explicit ORDER BY")
+    for block in query.find_all(exp.Query):
+        distinct = block.args.get("distinct")
+        picks_rows = (
+            block.args.get("limit")
+            or block.args.get("offset")
+            or (isinstance(distinct, exp.Distinct) and distinct.args.get("on"))
+        )
+        if picks_rows and not block.args.get("order"):
+            raise ValueError("row selection requires an explicit ORDER BY")
     names = set()
     for table in query.find_all(exp.Table):
         if not isinstance(table.this, exp.Identifier) or table.args.get("db"):

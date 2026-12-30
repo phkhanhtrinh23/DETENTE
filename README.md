@@ -37,37 +37,28 @@ for r in outcome.rounds:
 print(outcome.in_use.cost)
 ```
 
-Figure 1 uses Case A today (Ann 100/75, Bob 60/10, Cy 50/0). Case B changes Ann to
-70/45. Both have net revenue 125. Case B demonstrates information insufficiency for
-Marketing. Its total refunds of 55 and Ann's bucket starting at 40 imply a midpoint
-error of at most 7.5, below Privacy's threshold of 10. The protection witness for A
-instead changes Ann and Bob's refunds from 75 and 10 to 46 and 39.
+To search for counterexamples at random with the same shop agents, run
 
-The Table 3 replay uses hand-picked pairs, definition-only offers and a preference for
-domain levels among equally cheap feasible targets. It solves each round and yields
-lower bounds 0, 4, 12, 17 and upper costs 31, 31, 31, 17. For ordinary randomized
-search use `Detente(shop_problem(), scripted_agents()).run()` with the imports below.
-The eight-round search can finish with a higher cost and an open gap. SQL observations preserve doubles including signed zero,
-and decimals are exact fractions. Round and final checks stop on L > U + 1e-9.
+```python
+from detente import Detente
+from detente.example import shop_agents, shop_problem
 
-### Reference SQL Promotion
+outcome = Detente(shop_problem(), shop_agents()).run()
+```
 
-Run `uv run python -m detente.baseline` for a JSON comparison with scripted DETENTE.
-Both use the same shop prices, tests, hand-picked evidence, Upper and release rules.
-Each disclosed needing goal supplies a candidate view and a direct read recipe.
-The optimizer can select virtual or stored copies. Set prices using
-`Definition.materialized` and recipe reads to model refresh and execution costs.
-Both modes use temporary tables for validation. The shop charges the same for either.
+### What recipes can observe
 
-| Goals disclosed | Method | Best candidate | Cost in use |
-|---|---|---:|---:|
-| None | Scripted DETENTE | 17 | 17 |
-| None | Reference SQL Promotion | 31 | 31 |
-| All | Scripted DETENTE | 17 | 17 |
-| All | Reference SQL Promotion | 30 | 31 |
+Definitions expose unordered rows with duplicates. SQL and Python recipes receive
+a canonical ordering of each input so they cannot infer the source order. Use an
+explicit ordering for row selection and order-sensitive functions. For example,
+`first(sale ORDER BY order_id)` requires the definition to expose `order_id`.
+Include a tie-breaker when keys repeat. The validator checks for an ordering
+clause but cannot prove that the keys are unique.
 
-The minimum saving to switch is 2. Neither method here calls a model. These are
-example costs only. The full benchmark and equal-token comparisons remain pending.
+SQL recipes retain native DuckDB types. For evidence and Python programs,
+doubles preserve signed zero, decimals use exact fractions, and DuckDB renders
+nanosecond timestamps, nanosecond times and intervals as text before Python
+conversion can lose precision.
 
 ### Language models
 
@@ -77,7 +68,7 @@ reference programs. The shop defaults to no disclosure.
 
 ```python
 from detente import Detente, LanguageModelAgent, LanguageModelPlanner, Reply
-from detente.example import scripted_agents, shop_problem
+from detente.example import shop_problem
 
 problem = shop_problem()
 
