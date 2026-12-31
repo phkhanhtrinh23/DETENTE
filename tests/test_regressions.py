@@ -1,4 +1,5 @@
 from dataclasses import replace
+from datetime import date, datetime
 
 import pytest
 
@@ -41,8 +42,14 @@ from detente.trace import ShopPairSearch, orders
             "SELECT sum(sale) FROM orders",
             "SELECT sum(epoch_ns(ts)) FROM sales",
         ),
+        (
+            (1, 2),
+            "SELECT CASE WHEN sale = 1 THEN DATE 'infinity' ELSE DATE '9999-12-31' END AS d FROM orders",
+            "SELECT count(*) FROM orders WHERE sale = 1",
+            "SELECT count(*) FROM sales WHERE isinf(d)",
+        ),
     ],
-    ids=["float_threshold", "timestamp_ns"],
+    ids=["float_threshold", "timestamp_ns", "date_infinity"],
 )
 def test_sql_precision_bounds(amounts, definition, reference, recipe):
     a, b = (orders((1, "Ann", sale, 0)) for sale in amounts)
@@ -73,6 +80,26 @@ def test_sql_precision_bounds(amounts, definition, reference, recipe):
     upper = upper_bound(problem, catalog, [checked], [])
     assert lower <= upper.cost + 1e-9
     assert lower == upper.cost == 1
+
+
+@pytest.mark.parametrize("kind", ["DATE", "TIMESTAMP", "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_NS", "TIMESTAMPTZ"])
+def test_temporal_infinities_are_distinct(kind):
+    day = orders()
+    high = "2262-04-11" if kind == "TIMESTAMP_NS" else "9999-12-31"
+    low = "1677-09-22" if kind == "TIMESTAMP_NS" else "0001-01-01"
+    for infinity, finite in (("infinity", high), ("-infinity", low)):
+        infinite_result = day.query(f"SELECT '{infinity}'::{kind} AS t")
+        finite_result = day.query(f"SELECT '{finite}'::{kind} AS t")
+        assert infinite_result != finite_result
+        assert infinite_result.rows == ((infinity,),)
+
+
+def test_finite_temporal_values_and_nulls_keep_their_types():
+    result = orders().query(
+        """SELECT DATE '9999-12-31' AS d, TIMESTAMP '9999-12-31 23:59:59.999999' AS t,
+                  NULL::DATE AS missing, DATE '-infinity' AS "odd""name", 42 AS n"""
+    )
+    assert result.rows == ((date.max, datetime.max, None, "-infinity", 42),)
 
 
 def test_snapshot():

@@ -17,6 +17,8 @@ Row = tuple[Any, ...]
 Role = Literal["key", "attribute", "amount"]
 
 _BATCH = 500  # rows per INSERT
+_AS_TEXT = {"TIMESTAMP_NS", "TIME_NS", "INTERVAL"}
+_CHECK_INFINITY = {"DATE", "TIMESTAMP", "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP WITH TIME ZONE"}
 
 
 @dataclass(frozen=True)
@@ -107,6 +109,38 @@ _numbers = itertools.count()
 
 def _clean(value: Any) -> Any:
     return Fraction(value) if isinstance(value, Decimal) else value
+
+
+def _fetch_rows(result: duckdb.DuckDBPyRelation) -> list[Row]:
+    """Preserve temporal distinctions before DuckDB converts values to Python."""
+    types = [str(t) for t in result.types]
+    if not any(t in _AS_TEXT or t in _CHECK_INFINITY for t in types):
+        return result.fetchall()
+
+    result = result.project("*")  # disambiguate duplicate output labels
+    projection = []
+    markers = {}
+    for i, (name, kind) in enumerate(zip(result.columns, types, strict=True)):
+        column = '"' + name.replace('"', '""') + '"'
+        # Python truncates nanoseconds and folds interval months into days.
+        projection.append(f"CAST({column} AS VARCHAR)" if kind in _AS_TEXT else column)
+        if kind in _CHECK_INFINITY:
+            # Python maps +/-infinity onto finite datetime extrema. Keep the
+            # SQL spelling only for infinities, leaving finite values and NULLs intact.
+            markers[i] = f"CASE WHEN isinf({column}) THEN CAST({column} AS VARCHAR) END"
+
+    rows = result.project(", ".join([*projection, *markers.values()])).fetchall()
+    if not markers:
+        return rows
+    width = len(types)
+    restored = []
+    for row in rows:
+        values = list(row[:width])
+        for i, marker in zip(markers, row[width:], strict=True):
+            if marker is not None:
+                values[i] = marker
+        restored.append(tuple(values))
+    return restored
 
 
 def _drop(cursor: duckdb.DuckDBPyConnection, names: Sequence[str]) -> None:
@@ -221,17 +255,7 @@ class Database:
         try:
             result = cursor.sql(sql)
             columns = tuple(result.columns)
-            # Python datetime truncates nanoseconds and timedelta folds months
-            # into days. Convert these columns in DuckDB before fetching rows.
-            temporal = [str(t) in {"TIMESTAMP_NS", "TIME_NS", "INTERVAL"} for t in result.types]
-            if any(temporal):
-                result = result.project("*")  # disambiguate duplicate output labels
-                projection = []
-                for name, convert in zip(result.columns, temporal, strict=True):
-                    identifier = '"' + name.replace('"', '""') + '"'
-                    projection.append(f"CAST({identifier} AS VARCHAR)" if convert else identifier)
-                result = result.project(", ".join(projection))
-            rows = result.fetchall()
+            rows = _fetch_rows(result)
         except duckdb.Error as error:
             raise QueryError(str(error).splitlines()[0]) from error
         return Relation(columns, tuple(tuple(map(_clean, row)) for row in rows))
