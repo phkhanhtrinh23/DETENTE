@@ -2,7 +2,9 @@
 
 import math
 from collections.abc import Sequence
-from numbers import Real
+from decimal import Decimal
+from fractions import Fraction
+from numbers import Integral, Real
 from typing import Any
 
 from detente.model.database import Relation, observation_key
@@ -29,51 +31,56 @@ def as_answer(relation: Relation, keys: Sequence[str]) -> Answer:
     return answer
 
 
-def distance(given: Answer, right: Answer, relative: bool) -> float:
+def distance(given: Answer, right: Answer, relative: bool) -> float | Fraction:
     """The error of a given answer: the largest one over all cells."""
-    return _largest(given, right, lambda g, r: _cell_error(g, r, relative))
+    return _largest(given, right, lambda g, r: _compare(g, r, relative, shared=False))
 
 
-def least_error(first: Answer, second: Answer, relative: bool) -> float:
+def least_error(first: Answer, second: Answer, relative: bool) -> float | Fraction:
     """How well a single answer can serve two databases with these right answers."""
-    return _largest(first, second, lambda a, b: _cell_least_error(a, b, relative))
+    return _largest(first, second, lambda a, b: _compare(a, b, relative, shared=True))
 
 
-def _largest(first: Answer, second: Answer, error) -> float:
+def _largest(first: Answer, second: Answer, error) -> float | Fraction:
     worst = 0.0
     for key in first.keys() | second.keys():
         a, b = first.get(key), second.get(key)
         width = len(a if a is not None else b)
-        a, b = a or (None,) * width, b or (None,) * width
+        if width == 0 and (a is None or b is None):
+            return math.inf  # a key-only answer denotes a set
+        a, b = a if a is not None else (None,) * width, b if b is not None else (None,) * width
         if len(a) != len(b):
             return math.inf
         for x, y in zip(a, b, strict=True):
-            cell = error(x, y)
-            worst = max(worst, math.inf if math.isnan(cell) else cell)
+            worst = max(worst, error(x, y))
     return worst
 
 
-def _pair(a: Any, b: Any) -> tuple[Any, Any]:
-    # A missing row or value counts as zero next to a number, and as empty text next to a text.
-    empty = 0.0 if isinstance(a, Real) or isinstance(b, Real) else ""
-    return (empty if a is None else a), (empty if b is None else b)
+def _exact(value: Any) -> Any:
+    """Keep finite values exact even when one operand is a DOUBLE and the other an integer."""
+    if isinstance(value, Fraction):
+        return value
+    if isinstance(value, Integral):
+        return Fraction(int(value))
+    if isinstance(value, (Real, Decimal)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return value
+        if isinstance(value, Decimal) and not value.is_finite():
+            return float(value)
+        return Fraction(value)
+    return value
 
 
-def _cell_error(given: Any, right: Any, relative: bool) -> float:
-    given, right = _pair(given, right)
-    if given == right:
+def _compare(a: Any, b: Any, relative: bool, shared: bool) -> float | Fraction:
+    a, b = _exact(a), _exact(b)
+    # Missing values retain the numeric zero / empty text convention.
+    empty = Fraction(0) if isinstance(a, Real) or isinstance(b, Real) else ""
+    a, b = (empty if a is None else a), (empty if b is None else b)
+    if a == b or (isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b)):
         return 0.0
-    if not (isinstance(given, Real) and isinstance(right, Real)):
+    if not isinstance(a, Fraction) or not isinstance(b, Fraction):
         return math.inf
     if not relative:
-        return abs(given - right)
-    return abs(given - right) / abs(right) if right else math.inf
-
-
-def _cell_least_error(a: Any, b: Any, relative: bool) -> float:
-    a, b = _pair(a, b)
-    if a == b:
-        return 0.0
-    if not (isinstance(a, Real) and isinstance(b, Real)):
-        return math.inf
-    return abs(a - b) / ((abs(a) + abs(b)) if relative else 2)
+        return abs(a - b) / (2 if shared else 1)
+    denominator = abs(a) + abs(b) if shared else abs(b)
+    return abs(a - b) / denominator if denominator else math.inf

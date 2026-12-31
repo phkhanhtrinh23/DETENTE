@@ -121,6 +121,105 @@ def _clean(value: Any) -> Any:
     return Fraction(value) if isinstance(value, Decimal) else value
 
 
+_SCALARS = frozenset(
+    [
+        "boolean",
+        "tinyint",
+        "smallint",
+        "integer",
+        "bigint",
+        "hugeint",
+        "utinyint",
+        "usmallint",
+        "uinteger",
+        "ubigint",
+        "uhugeint",
+        "float",
+        "double",
+        "decimal",
+        "varchar",
+        "blob",
+        "bit",
+        "uuid",
+        "enum",
+        "date",
+        "time",
+        "time_ns",
+        "time_tz",
+        "timestamp",
+        "timestamp_s",
+        "timestamp_ms",
+        "timestamp_ns",
+        "timestamp_tz",
+        "interval",
+        "null",
+        "timestamp with time zone",
+        "time with time zone",
+    ]
+)
+
+
+def _has_tags(dtype) -> bool:
+    """Validate every leaf before conversion, including the inactive arms of a UNION."""
+    if dtype.id in _SCALARS:
+        return False
+    if dtype.id == "variant":
+        return True
+    if dtype.id not in {"tuple", "struct", "union", "array", "list", "map"}:
+        raise QueryError(f"unsupported observation type: {dtype}")
+    children = dtype.children[:1] if dtype.id == "array" else dtype.children
+    tagged = [_has_tags(child) for _, child in children]
+    return dtype.id == "union" or any(tagged)
+
+
+def _identifier(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _literal(name: str) -> str:
+    return "'" + name.replace("'", "''") + "'"
+
+
+def _tagged_sql(expr: str, dtype, depth: int = 0) -> str:
+    """Project tags before fetchall discards them. Preserve NULL containers separately."""
+
+    def child(sql, kind):
+        return _tagged_sql(sql, kind, depth + 1)
+
+    if dtype.id == "variant":
+        # Include the native tag even for values with identical Parquet encodings.
+        # An ARRAY/OBJECT inside a VARIANT can lose its inner tags in Parquet.
+        # Native LIST/STRUCT containers around scalar variants are handled below.
+        return (
+            f"CASE WHEN {expr} IS NULL THEN NULL "
+            f"WHEN variant_type({expr}) IN ('ARRAY', 'OBJECT') THEN error('unsupported composite VARIANT') "
+            f"ELSE struct_pack(tag := variant_typeof({expr}), payload := variant_to_parquet_variant({expr})) END"
+        )
+    if dtype.id in _SCALARS:
+        return f"CAST({expr} AS VARCHAR)" if str(dtype) in _AS_TEXT | _CHECK_INFINITY else expr
+    fields = dtype.children
+    if dtype.id in {"list", "array", "map"}:
+        item = f"__item{depth}"
+        if dtype.id == "map":
+            expr = f"map_entries({expr})"
+            key = child(f"{item}.key", fields[0][1])
+            value = child(f"{item}.value", fields[1][1])
+            body = f"row({key}, {value})"
+        else:
+            body = child(item, fields[0][1])
+        return f"list_transform({expr}, lambda {item}: {body})"
+    if dtype.id == "union":
+        values = [f"union_tag({expr})::VARCHAR"]
+        for name, kind in fields[1:]:
+            values.append(child(f"union_extract({expr}, {_literal(name)})", kind))
+    else:
+        values = []
+        for index, (name, kind) in enumerate(fields, 1):
+            field = _literal(name) if name else str(index)
+            values.append(child(f"struct_extract({expr}, {field})", kind))
+    return f"CASE WHEN {expr} IS NULL THEN NULL ELSE row({', '.join(values)}) END"
+
+
 def _nested_type(dtype):
     """Preserve temporal leaves before Python builds containers or merges equal map keys."""
     if str(dtype) in _AS_TEXT or str(dtype) in _CHECK_INFINITY:
@@ -148,15 +247,19 @@ def _fetch_rows(result: duckdb.DuckDBPyRelation) -> list[Row]:
     """Preserve temporal distinctions before DuckDB converts values to Python."""
     types = result.types
     # Top-level dates retain native Python types with separate infinity markers.
-    targets = [t if str(t) in _CHECK_INFINITY else _nested_type(t) for t in types]
-    if targets == types and not any(str(t) in _CHECK_INFINITY for t in types):
+    tagged = [_has_tags(t) for t in types]
+    targets = [t if tag or str(t) in _CHECK_INFINITY else _nested_type(t) for t, tag in zip(types, tagged, strict=True)]
+    if not any(tagged) and targets == types and not any(str(t) in _CHECK_INFINITY for t in types):
         return result.fetchall()
 
     result = result.project("*")  # disambiguate duplicate output labels
     projection = []
     markers = {}
     for i, (name, kind, target) in enumerate(zip(result.columns, types, targets, strict=True)):
-        column = '"' + name.replace('"', '""') + '"'
+        column = _identifier(name)
+        if tagged[i]:
+            projection.append(_tagged_sql(column, kind))
+            continue
         # Python truncates nanoseconds, folds interval months into days and
         # compares offset-aware times by UTC. SQL can observe each local hour and offset.
         projection.append(f"CAST({column} AS {target})" if kind != target else column)
@@ -204,28 +307,57 @@ class Database:
 
     def legal(self) -> bool:
         """Whether keys are unique, amounts in range, references known, and no constraint is violated."""
-        for table in self.schema.tables:
-            keys = [tuple(row[i] for i in table.key) for row in self.rows[table.name]]
-            if table.key and (len(set(keys)) < len(keys) or any(None in key for key in keys)):
-                return False
-            for i, column in enumerate(table.columns):
-                if column.role == "amount" and column.domain:
-                    least, largest = min(column.domain), max(column.domain)
-                    if any(row[i] is not None and not least <= row[i] <= largest for row in self.rows[table.name]):
+        if any(len(row) != len(t.columns) for t in self.schema.tables for row in self.rows[t.name]):
+            return False
+        # Check the actual typed rows, including casts performed during INSERT.
+        try:
+            cursor = self._open()
+            for table in self.schema.tables:
+                source = f'{self._base}."{table.name}"'
+                if table.key:
+                    keys = [f'"{table.columns[i].name}"' for i in table.key]
+                    nulls = " OR ".join(f"{k} IS NULL" for k in keys)
+                    if cursor.execute(
+                        f"SELECT 1 FROM {source} GROUP BY {', '.join(keys)} HAVING count(*) > 1 OR {nulls} LIMIT 1"
+                    ).fetchone():
                         return False
-                if column.references is None:
-                    continue
-                target = self.schema.table(column.references)
-                known = {row[target.key[0]] for row in self.rows[target.name]}
-                if any(row[i] is not None and row[i] not in known for row in self.rows[table.name]):
-                    return False
+                for column in table.columns:
+                    field = f's."{column.name}"'
+                    if (
+                        column.role == "amount"
+                        and column.domain
+                        and cursor.execute(
+                            f"SELECT 1 FROM {source} s WHERE {field} NOT BETWEEN ? AND ? LIMIT 1",
+                            [min(column.domain), max(column.domain)],
+                        ).fetchone()
+                    ):
+                        return False
+                    if column.references:
+                        target = self.schema.table(column.references)
+                        key = target.columns[target.key[0]].name
+                        if cursor.execute(
+                            f"SELECT 1 FROM {source} s WHERE {field} IS NOT NULL AND NOT EXISTS "
+                            f'(SELECT 1 FROM {self._base}."{target.name}" t WHERE t."{key}" = {field}) LIMIT 1'
+                        ).fetchone():
+                            return False
+        except (duckdb.Error, OverflowError):
+            return False
         return not any(self.query(c.violations).rows for c in self.schema.constraints)
 
     def query(self, sql: str) -> Relation:
         """The result of a query over the base tables."""
         if sql not in self._relations:
+            from detente.model.definitions import tables_read
+
+            try:
+                unknown = {t.lower() for t in tables_read(sql)} - {t.name.lower() for t in self.schema.tables}
+                if unknown:
+                    raise ValueError(f"unknown base table: {sorted(unknown)[0]}")
+            except ValueError as error:
+                raise QueryError(str(error)) from error
             self._relations[sql] = self._execute(self._base, sql)
-        return self._relations[sql]
+        cached = self._relations[sql]
+        return Relation(cached.columns, deepcopy(cached.rows))
 
     def answer(self, sql: str) -> Relation | None:
         """The same for a definition, or none if it fails on this database, e.g., at a cast."""
@@ -244,7 +376,7 @@ class Database:
             visible = {}
             for name, sql in definitions.items():
                 relation = self.query(sql)
-                visible[name] = Relation(relation.columns, tuple(sorted(deepcopy(relation.rows), key=repr)))
+                visible[name] = Relation(relation.columns, tuple(sorted(relation.rows, key=repr)))
             return _call(program, visible | dict(extra))
 
         # Direct Recipe instances bypass recipe_from_sql at proposal time.
@@ -275,9 +407,16 @@ class Database:
             # A definition denotes a bag. Break SQL sort ties such as +/-0 by
             # representation so rowid and tied window keys cannot reveal source order.
             source_sql = source.rstrip().removesuffix(";")
+            # The same variant payload can have several tags even when native
+            # sorting and VARCHAR both compare equal. Also order by those tags.
+            metadata = cursor.sql(source).project("*")
+            ordering = ["COLUMNS(*)", "CAST(COLUMNS(*) AS VARCHAR)"]
+            for label, dtype in zip(metadata.columns, metadata.types, strict=True):
+                if _has_tags(dtype):
+                    ordering.append(_tagged_sql(_identifier(label), dtype))
             cursor.execute(
                 f"CREATE OR REPLACE TABLE {target} AS SELECT * FROM ({source_sql}\n) AS observed "
-                "ORDER BY COLUMNS(*), CAST(COLUMNS(*) AS VARCHAR)"
+                f"ORDER BY {', '.join(ordering)}"
             )
         else:
             columns = ", ".join(f'"{c}" {_type(relation, i)}' for i, c in enumerate(relation.columns))
@@ -289,6 +428,11 @@ class Database:
         cursor = self._open()
         self._use(schema)
         try:
+            from detente.model.definitions import order_checks
+
+            for check in order_checks(sql):
+                if cursor.execute(check).fetchone():
+                    raise QueryError("ORDER BY keys are not unique")
             result = cursor.sql(sql)
             columns = tuple(result.columns)
             rows = _fetch_rows(result)
@@ -306,11 +450,15 @@ class Database:
             return self._cursor
         cursor = _instance().cursor()
         cursor.execute(f"CREATE SCHEMA {self._base}")
-        for table in self.schema.tables:
-            columns = ", ".join(f'"{c.name}" {c.type}' for c in table.columns)
-            cursor.execute(f'CREATE TABLE {self._base}."{table.name}" ({columns})')
-            _insert(cursor, f'{self._base}."{table.name}"', self.rows[table.name])
-        weakref.finalize(self, _drop, cursor, (self._base, self._offered))
+        cleanup = weakref.finalize(self, _drop, cursor, (self._base, self._offered))
+        try:
+            for table in self.schema.tables:
+                columns = ", ".join(f'"{c.name}" {c.type}' for c in table.columns)
+                cursor.execute(f'CREATE TABLE {self._base}."{table.name}" ({columns})')
+                _insert(cursor, f'{self._base}."{table.name}"', self.rows[table.name])
+        except (duckdb.Error, OverflowError):
+            cleanup()
+            raise
         self._cursor = cursor
         return cursor
 

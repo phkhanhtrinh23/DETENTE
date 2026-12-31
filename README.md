@@ -52,8 +52,13 @@ Definitions expose unordered rows with duplicates. SQL and Python recipes receiv
 a canonical ordering of each input so they cannot infer the source order. Use an
 explicit ordering for row selection and order-sensitive functions. For example,
 `first(sale ORDER BY order_id)` requires the definition to expose `order_id`.
-Include a tie-breaker when keys repeat. The validator checks for an ordering
-clause but cannot prove that the keys are unique.
+For row selection with `LIMIT`, `OFFSET` or `DISTINCT ON`, order by all projected
+expressions. For order-sensitive aggregates and windows, use explicit ordering
+columns. When the result can depend on ties, DETENTE checks uniqueness on the
+input table or rejects queries it cannot check. These checks are conservative.
+The supported SQL functions and operators are listed in `detente/model/definitions.py`.
+Sampling, volatile functions and unlisted operations are rejected for definitions,
+references and recipes.
 
 SQL recipes retain native DuckDB types. For evidence and Python programs,
 doubles preserve signed zero, decimals use exact fractions, and DuckDB renders
@@ -66,6 +71,36 @@ For lists, arrays, structs and maps, the checker compares nested values recursiv
 Row order is irrelevant, but duplicates, list positions, struct fields, map entry
 order and NULLs are observable. DuckDB converts temporal fields inside these
 containers to text for Python while SQL recipes retain the native types.
+
+For `UNION`, the checker records the active member and typed fields. For scalar
+`VARIANT` values it records DuckDB's type tag and Parquet variant encoding.
+Both work inside native containers. A `VARIANT` whose payload is itself an array
+or object is excluded because its encoding can lose inner type tags. Use a native
+list, struct or map of scalar variants instead. Unknown result types are rejected.
+Python callers receive defensive copies of cached query results.
+
+### Answer and evidence checks
+
+- DuckDB converts base rows to the declared types before DETENTE checks primary
+  keys, foreign keys, amount ranges and business rules.
+- A key-only answer denotes a set. A missing key in such an answer has infinite
+  error. For ordinary value columns the missing-row convention is zero for
+  numbers and empty text for strings.
+- Finite numeric errors use exact fractions of the values returned by SQL.
+  Zero error means exact equality. Two NaN cells compare equal. A NaN and a
+  different value have infinite error. Infinities must agree in sign.
+- Linear solver tolerances govern candidate selection only. DETENTE checks
+  dual bounds with rational arithmetic and checks candidate answers at both
+  endpoints. An inconclusive certificate cannot justify a recipe or a leak.
+- The validation cache distinguishes the reference SQL, answer keys, questions,
+  error metric, recipe, input definitions and database. Changing a degree
+  reuses the computed error and applies the new threshold.
+
+Run `uv run pytest -q tests/test_detente_w4.py tests/test_observation_properties.py`
+for the audit and property tests. Hypothesis generates related databases, views
+and recipes to check that equal observations give equal outputs. It also checks
+that the least error never exceeds the worst error of a shared answer. This
+tests the supported cases without proving equivalence for arbitrary programs.
 
 ### Language models
 
@@ -145,7 +180,7 @@ detente/
 
 - Goals and definitions are SQL queries that DuckDB runs. A recipe is SQL, too, or a Python
   function over the answers that its agent sees.
-- Recipes over sums of amounts with finite bounds are proved correct by linear programs. All others are tested on today's data,
+- For bounded sums, linear programs can certify recipes under the supplied sum model. Recipes are tested on today's data,
   random legal databases, and all stored pairs. The equivalence prover and the bounded checker
   that the paper mentions are external tools and not included.
 - The search for pairs edits tables. The edits that the paper leaves to the agent for general code

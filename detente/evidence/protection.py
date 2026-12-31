@@ -2,11 +2,9 @@
 
 from collections.abc import Collection, Hashable, Mapping
 
-import numpy as np
-
 from detente.evidence.facts import Doubt, Leak, SafeView
 from detente.evidence.search import PairSearch
-from detente.evidence.sums import value_range
+from detente.evidence.sums import certified_range, value_range
 from detente.model import Definition, Problem, ProtectingGoal, least_error
 from detente.model.definitions import copied_table, tables_read
 
@@ -49,11 +47,11 @@ def check_protection(
 
 def _tolerating_degree(goal: ProtectingGoal, seen: Collection[Definition]) -> int:
     """The first degree that the range of the value satisfies, or 0 if the range is unknown."""
-    ends = value_range(goal, seen)
+    ends = certified_range(goal, seen)
     if ends is None:
         return 0
     # The programs work with real amounts. Whole amounts can only have a smaller range.
-    least, largest = ({(): (float(np.dot(goal.sums.weights, x)),)} for x in ends)
+    least, largest = ({(): (value,)} for value in ends)
     error = least_error(least, largest, goal.relative)
     return next(r for r in range(goal.given_up + 1) if goal.protects(error, r))
 
@@ -79,6 +77,9 @@ def _sums_protect(search: PairSearch, goal: ProtectingGoal, seen: Collection[Def
         return False
     today = search.problem.today
     first, second = (goal.sums.database(x) for x in ends)
-    alike = all(d.answer(o.sql) == today.answer(o.sql) for d in (first, second) for o in seen)
+    alike = all(
+        (reference := today.answer(o.sql)) is not None and first.answer(o.sql) == second.answer(o.sql) == reference
+        for o in seen
+    )
     legal = first.legal() and second.legal()
     return legal and alike and goal.protects(goal.least_error(first, second), degree)

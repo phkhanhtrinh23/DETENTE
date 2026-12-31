@@ -3,10 +3,12 @@
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from fractions import Fraction
 
 from detente.evidence.edits import random_database
 from detente.evidence.facts import Pair
 from detente.model import Database, Definition, NeedingGoal, Problem, Recipe
+from detente.model.database import observation_key
 from detente.model.definitions import recipe_from_sql
 
 
@@ -30,7 +32,7 @@ class RecipeTests:
         self._common += [random_database(problem.schema, rows, (seed, k)) for k in range(random_databases)]
         self._pairs: dict[str, list[Pair]] = {g.name: [] for g in problem.needs}
         self._days: dict[str, list[Database]] = {g.name: [] for g in problem.needs}
-        self._errors: dict[tuple, float | str] = {}
+        self._errors: dict[tuple, float | Fraction | str] = {}
 
     def add_pair(self, pair: Pair) -> None:
         self._pairs[pair.goal].append(pair)
@@ -68,10 +70,12 @@ class RecipeTests:
 
     def _error(
         self, goal: NeedingGoal, recipe: Recipe, definitions: Mapping[str, Definition], database: Database
-    ) -> float | str:
+    ) -> float | Fraction | str:
         """The error of a recipe, or why it cannot run. Known errors are not computed again."""
         read = frozenset((name, definitions[name].sql) for name in recipe.reads)
-        key = (recipe, read, id(database))  # the databases of the tests live as long as this object
+        # The same goal name may be reused with a new reference, metric or question set.
+        spec = (goal.reference, goal.keys, goal.relative, observation_key(goal.questions))
+        key = (spec, recipe, read, database)
         if key not in self._errors:
             try:
                 self._errors[key] = goal.error(recipe, definitions, database)

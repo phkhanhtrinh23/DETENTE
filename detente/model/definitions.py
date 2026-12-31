@@ -11,7 +11,41 @@ from detente.model.database import Program, Schema
 
 QUESTIONS = "questions"  # the name under which a recipe reads the keys that its goal asks for
 
-_CHANGING = {"random", "rand", "setseed", "getenv", "uuid", "gen_random_uuid", "now", "today", "getvariable", "nextval"}
+
+def _names(words: str) -> frozenset[str]:
+    return frozenset(words.split())
+
+
+# Only pure expressions in the supported analytical SQL subset are admitted.
+_FUNCTIONS = _names(
+    """
+    and or xor abs acos asin atan atan2 ceil ceiling cos degrees exp floor ln log log2 log10 mod pi pow power radians
+    round sign signbit sin sqrt tan trunc truncate
+    count count_if sum avg min max median stddev stddev_pop stddev_samp variance var_pop var_samp
+    cast try_cast case if coalesce nullif greatest least is_inf is_nan is_finite isfinite isnan isinf
+    array array_value array_length array_size array_contains array_slice array_concat array_sort
+    list_extract list_transform list_contains list_sort list_count list_sum len length
+    map map_keys map_values map_entries map_extract map_extract_value struct struct_pack struct_extract row
+    union_value union_extract union_tag variant_typeof variant_type variant_extract typeof
+    concat concat_ws lower upper trim ltrim rtrim substring substr left right replace split str_split
+    starts_with ends_with contains regexp_like regexp_matches regexp_replace
+    date date_diff date_add date_sub date_trunc timestamp_trunc extract date_part year quarter month week
+    day dayofmonth dayofweek dayofyear hour minute second epoch epoch_ns epoch_ms epoch_us make_date
+    make_time make_timestamp make_timestamp_ns strftime strptime time_to_str str_to_time
+    exists rank dense_rank
+"""
+)
+_OPERATORS = _names(
+    """
+    select from table tablealias column identifier literal null boolean star alias aliases datatype datatypeparam
+    where group having qualify distinct order ordered limit offset fetch fetchoptions sampleoptions
+    join with cte union intersect except subquery paren tuple bracket slice lambda kwarg propertyeq
+    structkwarg columndef var interval window windowspec filter withingroup ignorenulls respectnulls
+    add sub mul div intdiv neg mod pow dpipe bitwiseand bitwiseor bitwisexor bitwisenot bitwiseleftshift
+    bitwiserightshift and or not xor is eq neq nullsafeeq nullsafeneq gt gte lt lte between in like ilike
+    escape grouping sets groupingsets rollup cube collate attimezone hexstring bytestring rawstring
+"""
+)
 
 
 _ORDER_SENSITIVE = {
@@ -68,8 +102,8 @@ class Recipe:
 
 
 @functools.lru_cache(maxsize=4096)
-def tables_read(sql: str) -> frozenset[str]:
-    """The tables that a query reads. Raises if it is not one deterministic SELECT."""
+def _validated(sql: str) -> tuple[frozenset[str], tuple[str, ...]]:
+    """Validate syntax and prepare any data-dependent checks for ordering ties."""
     try:
         statements = sqlglot.parse(sql, read="duckdb")
     except sqlglot.errors.SqlglotError as error:
@@ -77,12 +111,28 @@ def tables_read(sql: str) -> frozenset[str]:
     if len(statements) != 1 or not isinstance(statements[0], exp.Query):
         raise ValueError("only one SELECT is allowed")
     query = statements[0]
-    for call in query.find_all(exp.Func):
-        name = call.name if isinstance(call, exp.Anonymous) else call.sql_name()
-        if name.lower() in _CHANGING or name.lower().startswith("current_"):
-            raise ValueError(f"{name.lower()} depends on time or chance")
-        if name.lower() in _ORDER_SENSITIVE and not _ordered(call):
-            raise ValueError(f"{name.lower()} requires an explicit ORDER BY")
+    checks = []
+    for node in query.walk():
+        if isinstance(node, exp.TableSample):
+            raise ValueError("sampling is not deterministic")
+        if isinstance(node, exp.Column) and node.name.lower() in {
+            "current_schema",
+            "current_catalog",
+            "current_user",
+            "session_user",
+        }:
+            raise ValueError("session-dependent expression")
+        if not isinstance(node, exp.Func):
+            if node.key not in _OPERATORS:
+                raise ValueError(f"unsupported SQL operator: {node.key}")
+            continue
+        name = (node.name if isinstance(node, exp.Anonymous) else node.sql_name()).lower()
+        if name in _ORDER_SENSITIVE:
+            if not _ordered(node):
+                raise ValueError(f"{name} requires an explicit ORDER BY")
+            checks.extend(_tie_checks(node))
+        elif name not in _FUNCTIONS:
+            raise ValueError(f"unsupported or volatile SQL function: {name}")
     for block in query.find_all(exp.Query):
         distinct = block.args.get("distinct")
         picks_rows = (
@@ -90,15 +140,56 @@ def tables_read(sql: str) -> frozenset[str]:
             or block.args.get("offset")
             or (isinstance(distinct, exp.Distinct) and distinct.args.get("on"))
         )
-        if picks_rows and not block.args.get("order"):
-            raise ValueError("row selection requires an explicit ORDER BY")
+        if picks_rows:
+            order = block.args.get("order")
+            if not order:
+                raise ValueError("row selection requires an explicit ORDER BY")
+            keys = [item.this for item in order.expressions]
+            all_columns = any(isinstance(k, exp.Var) and k.name.upper() == "ALL" for k in keys)
+            if not all_columns and (not block.expressions or any(e.unalias() not in keys for e in block.expressions)):
+                raise ValueError("row selection must order by all projected expressions to break ties")
     names = set()
     for table in query.find_all(exp.Table):
         if not isinstance(table.this, exp.Identifier) or table.args.get("db"):
             raise ValueError("a query names tables only, without a schema and without functions")
         if not _is_local(table):
             names.add(table.name)
-    return frozenset(names)
+    return frozenset(names), tuple(checks)
+
+
+def _tie_checks(call: exp.Func) -> list[str]:
+    """For simple ordered aggregates/windows verify that the ordering keys are unique."""
+    orders = [child for child in call.iter_expressions() if isinstance(child, exp.Order)]
+    window = call.find_ancestor(exp.Window)
+    if window and window.args.get("order"):
+        orders.append(window.args["order"])
+    block = call.find_ancestor(exp.Select)
+    checks = []
+    for order in orders:
+        keys = [o.this for o in order.expressions]
+        if order.this is not None and order.this in keys and len(list(call.iter_expressions())) == 1:
+            continue
+        if not block or not block.args.get("from_") or block.args.get("joins") or block.args.get("with_"):
+            raise ValueError("cannot verify unique ordering keys in this query")
+        source = block.args["from_"].this
+        if not isinstance(source, exp.Table) or not all(isinstance(k, exp.Column) for k in keys):
+            raise ValueError("use explicit column names to break ordering ties")
+        if window:
+            keys += window.args.get("partition_by") or []
+        if block.args.get("group"):
+            keys += block.args["group"].expressions
+        group = ", ".join(k.sql(dialect="duckdb") for k in keys)
+        checks.append(f"SELECT 1 FROM {source.sql(dialect='duckdb')} GROUP BY {group} HAVING count(*) > 1 LIMIT 1")
+    return checks
+
+
+def tables_read(sql: str) -> frozenset[str]:
+    """The tables read by one supported SELECT."""
+    return _validated(sql)[0]
+
+
+def order_checks(sql: str) -> tuple[str, ...]:
+    return _validated(sql)[1]
 
 
 def _fold(name: str) -> str:

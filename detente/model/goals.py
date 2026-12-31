@@ -1,6 +1,7 @@
 """Goals with their degrees and losses."""
 
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import TYPE_CHECKING, Any
 
 from detente.model.answers import Answer, as_answer, distance, least_error
@@ -10,7 +11,10 @@ from detente.model.definitions import QUESTIONS, Definition, Recipe
 if TYPE_CHECKING:
     from detente.model.sums import SumModel
 
-_SLACK = 1e-9
+
+def within_bound(error: float | Fraction, bound: float | Fraction) -> bool:
+    """Goal thresholds use no solver slack, including for exact answers."""
+    return error <= bound
 
 
 @dataclass(frozen=True)
@@ -59,20 +63,20 @@ class NeedingGoal:
     def right_answer(self, database: Database) -> Answer:
         return as_answer(database.query(self.reference), self.keys)
 
-    def error(self, recipe: Recipe, definitions: dict[str, Definition], database: Database) -> float:
+    def error(self, recipe: Recipe, definitions: dict[str, Definition], database: Database) -> float | Fraction:
         """The error of a recipe on one database. Raises if the recipe cannot run."""
         offered = {name: definitions[name].sql for name in recipe.reads}
         extra = {QUESTIONS: Relation(self.keys, self.questions)} if self.questions else {}
         given = as_answer(database.run(recipe.program, offered, extra), self.keys)
         return distance(given, self.right_answer(database), self.relative)
 
-    def least_error(self, first: Database, second: Database) -> float:
+    def least_error(self, first: Database, second: Database) -> float | Fraction:
         return least_error(self.right_answer(first), self.right_answer(second), self.relative)
 
-    def degree_of(self, error: float) -> int:
+    def degree_of(self, error: float | Fraction) -> int:
         """The first degree that tolerates an error."""
         kept = range(self.given_up)
-        return next((r for r in kept if error <= self.degrees[r].bound + _SLACK), self.given_up)
+        return next((r for r in kept if within_bound(error, self.degrees[r].bound)), self.given_up)
 
 
 @dataclass(frozen=True)
@@ -101,10 +105,10 @@ class ProtectingGoal:
     def given_up(self) -> int:
         return len(self.degrees) - 1
 
-    def least_error(self, first: Database, second: Database) -> float:
+    def least_error(self, first: Database, second: Database) -> float | Fraction:
         values = [as_answer(d.query(self.value), ()) for d in (first, second)]
         return least_error(values[0], values[1], self.relative)
 
-    def protects(self, error: float, degree: int) -> bool:
+    def protects(self, error: float | Fraction, degree: int) -> bool:
         """Whether a pair with this least error leaves the value uncertain enough."""
-        return degree == self.given_up or error > self.degrees[degree].bound + _SLACK
+        return degree == self.given_up or not within_bound(error, self.degrees[degree].bound)
