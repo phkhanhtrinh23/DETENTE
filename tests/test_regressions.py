@@ -48,8 +48,14 @@ from detente.trace import ShopPairSearch, orders
             "SELECT count(*) FROM orders WHERE sale = 1",
             "SELECT count(*) FROM sales WHERE isinf(d)",
         ),
+        (
+            (12, 11),
+            "SELECT CASE WHEN sale = 12 THEN TIMETZ '12:00:00+01' ELSE TIMETZ '11:00:00+00' END AS v FROM orders",
+            "SELECT sale FROM orders",
+            "SELECT hour(v) FROM sales",
+        ),
     ],
-    ids=["float_threshold", "timestamp_ns", "date_infinity"],
+    ids=["float_threshold", "timestamp_ns", "date_infinity", "timetz_offset"],
 )
 def test_sql_precision_bounds(amounts, definition, reference, recipe):
     a, b = (orders((1, "Ann", sale, 0)) for sale in amounts)
@@ -92,6 +98,15 @@ def test_temporal_infinities_are_distinct(kind):
         finite_result = day.query(f"SELECT '{finite}'::{kind} AS t")
         assert infinite_result != finite_result
         assert infinite_result.rows == ((infinity,),)
+
+
+def test_timetz_preserves_local_time_offset_and_nulls():
+    day = orders()
+    local = day.query("SELECT TIMETZ '12:00:00.123456-03:30:12' AS v, NULL::TIMETZ AS missing")
+    utc = day.query("SELECT TIMETZ '15:30:12.123456+00' AS v, NULL::TIMETZ AS missing")
+    assert local.rows == (("12:00:00.123456-03:30:12", None),)
+    assert len({local, utc}) == 2
+    assert day.query("SELECT TIMETZ '12:00:00+01' AS v") == day.query("SELECT TIMETZ '12:00:00+01:00' AS v")
 
 
 def test_finite_temporal_values_and_nulls_keep_their_types():

@@ -17,7 +17,7 @@ Row = tuple[Any, ...]
 Role = Literal["key", "attribute", "amount"]
 
 _BATCH = 500  # rows per INSERT
-_AS_TEXT = {"TIMESTAMP_NS", "TIME_NS", "INTERVAL"}
+_AS_TEXT = {"TIMESTAMP_NS", "TIME_NS", "TIME WITH TIME ZONE", "INTERVAL"}
 _CHECK_INFINITY = {"DATE", "TIMESTAMP", "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP WITH TIME ZONE"}
 
 
@@ -122,7 +122,8 @@ def _fetch_rows(result: duckdb.DuckDBPyRelation) -> list[Row]:
     markers = {}
     for i, (name, kind) in enumerate(zip(result.columns, types, strict=True)):
         column = '"' + name.replace('"', '""') + '"'
-        # Python truncates nanoseconds and folds interval months into days.
+        # Python truncates nanoseconds, folds interval months into days and
+        # compares offset-aware times by UTC. SQL can observe each local hour and offset.
         projection.append(f"CAST({column} AS VARCHAR)" if kind in _AS_TEXT else column)
         if kind in _CHECK_INFINITY:
             # Python maps +/-infinity onto finite datetime extrema. Keep the

@@ -57,8 +57,9 @@ clause but cannot prove that the keys are unique.
 
 SQL recipes retain native DuckDB types. For evidence and Python programs,
 doubles preserve signed zero, decimals use exact fractions, and DuckDB renders
-nanosecond timestamps, nanosecond times and intervals as text before Python
-conversion can lose precision. Infinite dates and timestamps appear as `infinity`
+nanosecond timestamps, nanosecond times, intervals and `TIMETZ` values as text.
+This preserves the local time and UTC offset that SQL can inspect separately.
+Infinite dates and timestamps appear as `infinity`
 or `-infinity`, distinct from finite values such as `9999-12-31` and `0001-01-01`.
 
 ### Language models
