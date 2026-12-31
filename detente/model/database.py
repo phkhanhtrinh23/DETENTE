@@ -6,6 +6,7 @@ import struct
 import weakref
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
@@ -85,10 +86,19 @@ class Relation:
 
     @functools.cached_property
     def _counts(self) -> Counter:
+        return Counter(tuple(observation_key(v) for v in row) for row in self.rows)
+
+
+def observation_key(value: Any) -> Any:
+    """A hashable key that preserves order within a value, including map entries."""
+    if isinstance(value, float):
         # SQL can distinguish signed zeros even though Python compares them equal.
-        return Counter(
-            tuple((float, struct.pack(">d", v)) if isinstance(v, float) else v for v in row) for row in self.rows
-        )
+        return (float, struct.pack(">d", value))
+    if isinstance(value, (list, tuple)):
+        return (type(value), tuple(observation_key(item) for item in value))
+    if isinstance(value, dict):
+        return (dict, tuple((observation_key(k), observation_key(v)) for k, v in value.items()))
+    return value
 
 
 Program = str | Callable[[Mapping[str, Relation]], Relation]
@@ -111,21 +121,46 @@ def _clean(value: Any) -> Any:
     return Fraction(value) if isinstance(value, Decimal) else value
 
 
+def _nested_type(dtype):
+    """Preserve temporal leaves before Python builds containers or merges equal map keys."""
+    if str(dtype) in _AS_TEXT or str(dtype) in _CHECK_INFINITY:
+        return duckdb.sqltype("VARCHAR")
+    if dtype.id not in {"list", "array", "map", "struct", "tuple"}:
+        return dtype
+    children = dtype.children
+    if dtype.id == "array":
+        return duckdb.array_type(_nested_type(children[0][1]), children[1][1])
+    types = [_nested_type(child) for _, child in children]
+    if types == [child for _, child in children]:
+        return dtype
+    if dtype.id == "list":
+        return duckdb.list_type(types[0])
+    if dtype.id == "map":
+        return duckdb.map_type(*types)
+    if dtype.id == "tuple":
+        return duckdb.sqltype(f"TUPLE({', '.join(map(str, types))})")
+    if not children[0][0]:  # unnamed ROW fields on older DuckDB versions
+        return duckdb.struct_type(types)
+    return duckdb.struct_type({name: t for (name, _), t in zip(children, types, strict=True)})
+
+
 def _fetch_rows(result: duckdb.DuckDBPyRelation) -> list[Row]:
     """Preserve temporal distinctions before DuckDB converts values to Python."""
-    types = [str(t) for t in result.types]
-    if not any(t in _AS_TEXT or t in _CHECK_INFINITY for t in types):
+    types = result.types
+    # Top-level dates retain native Python types with separate infinity markers.
+    targets = [t if str(t) in _CHECK_INFINITY else _nested_type(t) for t in types]
+    if targets == types and not any(str(t) in _CHECK_INFINITY for t in types):
         return result.fetchall()
 
     result = result.project("*")  # disambiguate duplicate output labels
     projection = []
     markers = {}
-    for i, (name, kind) in enumerate(zip(result.columns, types, strict=True)):
+    for i, (name, kind, target) in enumerate(zip(result.columns, types, targets, strict=True)):
         column = '"' + name.replace('"', '""') + '"'
         # Python truncates nanoseconds, folds interval months into days and
         # compares offset-aware times by UTC. SQL can observe each local hour and offset.
-        projection.append(f"CAST({column} AS VARCHAR)" if kind in _AS_TEXT else column)
-        if kind in _CHECK_INFINITY:
+        projection.append(f"CAST({column} AS {target})" if kind != target else column)
+        if str(kind) in _CHECK_INFINITY:
             # Python maps +/-infinity onto finite datetime extrema. Keep the
             # SQL spelling only for infinities, leaving finite values and NULLs intact.
             markers[i] = f"CASE WHEN isinf({column}) THEN CAST({column} AS VARCHAR) END"
@@ -209,7 +244,7 @@ class Database:
             visible = {}
             for name, sql in definitions.items():
                 relation = self.query(sql)
-                visible[name] = Relation(relation.columns, tuple(sorted(relation.rows, key=repr)))
+                visible[name] = Relation(relation.columns, tuple(sorted(deepcopy(relation.rows), key=repr)))
             return _call(program, visible | dict(extra))
 
         # Direct Recipe instances bypass recipe_from_sql at proposal time.

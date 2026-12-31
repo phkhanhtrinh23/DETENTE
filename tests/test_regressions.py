@@ -54,8 +54,20 @@ from detente.trace import ShopPairSearch, orders
             "SELECT sale FROM orders",
             "SELECT hour(v) FROM sales",
         ),
+        (
+            (1, 2),
+            "SELECT [sale, refund] AS amounts FROM orders",
+            "SELECT sale FROM orders",
+            "SELECT amounts[1] FROM sales",
+        ),
+        (
+            (1, 2),
+            "SELECT {'events': map(['start'], [[make_timestamp_ns(sale::BIGINT)]])} AS info FROM orders",
+            "SELECT sale FROM orders",
+            "SELECT epoch_ns(info.events['start'][1]) FROM sales",
+        ),
     ],
-    ids=["float_threshold", "timestamp_ns", "date_infinity", "timetz_offset"],
+    ids=["float_threshold", "timestamp_ns", "date_infinity", "timetz_offset", "list", "nested_timestamp"],
 )
 def test_sql_precision_bounds(amounts, definition, reference, recipe):
     a, b = (orders((1, "Ann", sale, 0)) for sale in amounts)
@@ -275,3 +287,54 @@ def test_source_order_cannot_refute_the_lower_bound():
 def test_direct_run_rejects_implicit_order(sql):
     with pytest.raises(QueryError, match="ORDER BY"):
         CASE_A.run(sql, {"sales": "SELECT sale FROM orders ORDER BY order_id"}, {})
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("[1,2]", "[2,1]"),
+        ("[1,1,2]", "[1,2]"),
+        ("[NULL]::INT[]", "[]::INT[]"),
+        ("NULL::INT[]", "[NULL]::INT[]"),
+        ("[0.0::DOUBLE]", "[-0.0::DOUBLE]"),
+        ("[DATE 'infinity']::DATE[1]", "[DATE '9999-12-31']::DATE[1]"),
+        ("{'x':[1,NULL]}", "{'x':[NULL,1]}"),
+        ("{'x':[1]}", "{'y':[1]}"),
+        ("map(['a','b'],[1,2])", "map(['b','a'],[2,1])"),
+        ("row(1,make_timestamp_ns(1))", "row(1,make_timestamp_ns(2))"),
+    ],
+)
+def test_nested_observations(first, second):
+    a, b = orders(), orders()
+    same = a.query(f"SELECT {first} AS v")
+    copy = b.query(f"SELECT {first} AS v")
+    assert same == copy and hash(same) == hash(copy)
+    assert len({same, copy, b.query(f"SELECT {second} AS v")}) == 2
+
+
+def test_nested_rows_form_a_multiset():
+    day = orders((1, "Ann", 1, 0), (1, "Bob", 2, 0), (1, "Cy", 2, 0))
+    sql = "SELECT [sale,refund] AS amounts FROM orders"
+    assert day.query(sql) == day.query(sql + " ORDER BY sale DESC")
+    assert day.query(sql) != day.query("SELECT DISTINCT [sale,refund] AS amounts FROM orders")
+
+
+def test_temporal_map_keys_survive_python_conversion():
+    day = orders()
+    sql = "SELECT map([TIMETZ '12:00:00+01',TIMETZ '11:00:00+00'], [1,2]) AS v"
+    assert day.query(sql).rows == (({"12:00:00+01": 1, "11:00:00+00": 2},),)
+
+
+def test_nested_answer_keys_and_mutable_python_inputs():
+    day = orders((1, "Ann", 1, 0))
+    sql = "SELECT [customer] AS id, {'amounts':[sale, refund]} AS v FROM orders"
+    goal = NeedingGoal("amounts", sql, ("id",), (Degree(0, 0), Degree(0, 10)))
+    recipe = Recipe("amounts", "SELECT * FROM sales", frozenset({"sales"}))
+    assert goal.error(recipe, {"sales": Definition("sales", sql)}, day) == 0
+
+    def mutate(view):
+        view["sales"].rows[0][1]["amounts"].clear()
+        return view["sales"]
+
+    day.run(mutate, {"sales": sql}, {})
+    assert day.query(sql).rows[0][1]["amounts"] == [1, 0]

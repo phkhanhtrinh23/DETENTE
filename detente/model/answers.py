@@ -5,9 +5,14 @@ from collections.abc import Sequence
 from numbers import Real
 from typing import Any
 
-from detente.model.database import Relation
+from detente.model.database import Relation, observation_key
 
 Answer = dict[tuple[Any, ...], tuple[Any, ...]]
+
+
+def _cell(value: Any) -> Any:
+    # Scalar numbers retain the goal's error metric. Nested cells compare exactly.
+    return observation_key(value) if isinstance(value, (list, tuple, dict)) else value
 
 
 def as_answer(relation: Relation, keys: Sequence[str]) -> Answer:
@@ -18,7 +23,7 @@ def as_answer(relation: Relation, keys: Sequence[str]) -> Answer:
         raise ValueError(f"the answer has no column {missing[0]!r}")
     at = [columns.index(k.lower()) for k in keys]
     rest = [i for i in range(len(columns)) if i not in at]
-    answer = {tuple(row[i] for i in at): tuple(row[i] for i in rest) for row in relation.rows}
+    answer = {tuple(_cell(row[i]) for i in at): tuple(_cell(row[i]) for i in rest) for row in relation.rows}
     if len(answer) < len(relation.rows):
         raise ValueError("the answer has several rows for one key")
     return answer

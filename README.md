@@ -62,6 +62,11 @@ This preserves the local time and UTC offset that SQL can inspect separately.
 Infinite dates and timestamps appear as `infinity`
 or `-infinity`, distinct from finite values such as `9999-12-31` and `0001-01-01`.
 
+For lists, arrays, structs and maps, the checker compares nested values recursively.
+Row order is irrelevant, but duplicates, list positions, struct fields, map entry
+order and NULLs are observable. DuckDB converts temporal fields inside these
+containers to text for Python while SQL recipes retain the native types.
+
 ### Language models
 
 Recipe and counter-offer prompts include the owner's approved SQL. Planning prompts
