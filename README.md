@@ -21,7 +21,7 @@ uv run pytest -q
 
 ## Data
 
-The repository has no data. A problem is described by a schema with its constraints, today's rows,
+A problem is described by a schema with its constraints, today's rows,
 the goals with their reference queries, the levels, and the prices. The running example of the
 paper is in `detente/example.py`; random legal databases for the tests are drawn from the domains
 of the columns with a fixed seed.
@@ -172,7 +172,7 @@ detente/
     switching.py       checks before a switch, and upkeep of memories after changes
     language_model.py  agents and a planner that ask a language model for SQL
   example.py           the running example of the paper
-  trace.py             deterministic Table 3 replay
+  trace.py             deterministic replay
   baseline.py          Reference SQL Promotion and shop comparison
 ```
 
